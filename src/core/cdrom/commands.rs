@@ -1,8 +1,8 @@
-use crate::core::cdrom::disc::{AudioLeftRight, DiscTime, TrackType, BCD};
-use crate::core::cdrom::{CDRom, Command, CommandState, DriveState, PendingIrq, Region, CDROM_VER};
+use crate::core::cdrom::disc::{AudioLeftRight, BCD, DiscTime, TrackType};
+use crate::core::cdrom::{CDROM_VER, CDRom, Command, CommandState, DriveState, PendingIrq, Region};
 use crate::core::interrupt::IrqHandler;
 use std::process::exit;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 
 pub(super) const INT1 : u8 = 0x01;
 pub(super) const INT2 : u8 = 0x02;
@@ -16,6 +16,14 @@ pub(super) const STAT_NO_DATA : &[u8] = &[];
 pub(super) const FIRST_RESPONSE_IRQ_DELAY_44100 : usize = 1;
 pub(super) const STD_SECOND_RESPONSE_IRQ_DELAY_44100 : usize = delay_cycles_44100(0x4A73);
 pub(super) const INIT_SECOND_RESPONSE_IRQ_DELAY_44100 : usize = 2000;
+/*
+ Init's second response must arrive quickly: the BIOS waits for it with a bounded
+ busy-loop (OpenBIOS' cdromInnerInit uses 30000 iterations, roughly 550 ticks at
+ 44100Hz here) and gives up otherwise. Since a re-issued Init restarts this delay,
+ a value larger than that window makes the second response never fire at all,
+ leaving the BIOS stuck in "while (!cdromInnerInit());".
+*/
+pub(super) const OPEN_BIOS_INIT_SECOND_RESPONSE_IRQ_DELAY_44100 : usize = 150;
 pub(super) const GET_ID_SECOND_RESPONSE_IRQ_DELAY_44100: usize = 2000;
 pub(super) const READ_TOC_SECOND_RESPONSE_IRQ_DELAY_44100: usize = 2000;
 
@@ -596,7 +604,7 @@ impl CDRom {
                 STAT_NO_ERR,
                 CommandState::Delay {
                     cmd: Command::Init,
-                    delay_cycles: INIT_SECOND_RESPONSE_IRQ_DELAY_44100,
+                    delay_cycles: if self.open_bios_detected { OPEN_BIOS_INIT_SECOND_RESPONSE_IRQ_DELAY_44100 } else { INIT_SECOND_RESPONSE_IRQ_DELAY_44100 },
                     next_state: Box::new(
                         CommandState::Response2 { cmd: Command::Init }
                     )

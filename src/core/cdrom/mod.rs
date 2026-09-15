@@ -10,6 +10,7 @@ use crate::core::cdrom::commands::INT5;
 use crate::core::cdrom::disc::{AudioLeftRight, Disc, DiscState, DiscTime, TrackSectorDataSize};
 use crate::core::cdrom::xaadpcm::XaAdpcmState;
 use crate::core::clock::Clock;
+use crate::core::config::Config;
 use crate::core::dma::DmaDevice;
 use crate::core::interrupt::{InterruptType, IrqHandler};
 use crate::core::snapshot::SnapshotAware;
@@ -196,6 +197,7 @@ struct PendingIrq {
 const CHANGE_DISK_CYCLES: usize = 44_100 * 2;
 
 pub struct CDRom {
+    open_bios_detected: bool,
     drive_state: DriveState,
     disc: Option<Disc>,
     bank_address: usize,
@@ -362,8 +364,9 @@ impl Resettable for CDRom {
 }
 
 impl CDRom {
-    pub fn new() -> Self {
+    pub fn new(config: &Config) -> Self {
         Self {
+            open_bios_detected: config.open_bios_detected,
             drive_state: DriveState::Idle,
             disc: None,
             bank_address: 0,

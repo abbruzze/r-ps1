@@ -1,10 +1,37 @@
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
 use crate::core::cdrom::Region;
 
 pub struct Bios {
     pub redump_name: &'static str,
     pub region: Region,
     pub date: &'static str,
+}
+
+impl Bios {
+    /// Signature shared by every OpenBIOS build: it is the `printf` format string of the
+    /// kernel banner ("PS-X Realtime Kernel OpenBios - build id %s."), so its content is
+    /// stable across builds while its offset is not. This is why OpenBIOS cannot be
+    /// recognized through `PS1_BIOS_SET`: being built from source, its MD5 changes on
+    /// every build.
+    const OPENBIOS_SIGNATURE: &'static [u8] = b"PS-X Realtime Kernel OpenBios";
+
+    /// Checks whether the BIOS image at `path` is an OpenBIOS one, by looking for its
+    /// signature anywhere in the image.
+    pub fn is_openbios<P: AsRef<Path>>(path: P) -> io::Result<bool> {
+        let mut bytes = Vec::new();
+        File::open(path)?.read_to_end(&mut bytes)?;
+        Ok(Self::has_openbios_signature(&bytes))
+    }
+
+    /// Checks whether an already loaded BIOS image contains the OpenBIOS signature.
+    pub fn has_openbios_signature(bytes: &[u8]) -> bool {
+        bytes
+            .windows(Self::OPENBIOS_SIGNATURE.len())
+            .any(|window| window == Self::OPENBIOS_SIGNATURE)
+    }
 }
 
 pub static PS1_BIOS_SET: std::sync::LazyLock<HashMap<&'static str, Bios>> = std::sync::LazyLock::new(|| HashMap::from([

@@ -1,7 +1,7 @@
 use crate::audio::cpal::CpalAudioDevice;
 use crate::audio::{AudioDevice, AudioSample};
 use crate::cheats::Cheats;
-use crate::core::bios::PS1_BIOS_SET;
+use crate::core::bios::{Bios, PS1_BIOS_SET};
 use crate::core::cdrom::disc::DiscState;
 use crate::core::cdrom::{CDOperation, CDRom, Region};
 use crate::core::clock::EventType;
@@ -201,7 +201,7 @@ impl Resettable for Emulator {
 }
 
 impl Emulator {
-    pub fn new(config:Config,logger: Logger,renderer:Box<dyn Renderer>,gui_event_rx: Receiver<GUIEvent>) -> Self {
+    pub fn new(mut config:Config,logger: Logger,renderer:Box<dyn Renderer>,gui_event_rx: Receiver<GUIEvent>) -> Self {
         info!("Loading bios ...");
 
         let bios = ArrayMemory::load_from_file(config.bios_path.as_deref().unwrap(),BIOS_LEN,true,0,0).unwrap();
@@ -211,6 +211,10 @@ impl Emulator {
             }
             None => {
                 warn!("Bios MD5 '{}' not found",bios.md5.to_lowercase());
+                if Bios::is_openbios(config.bios_path.clone().unwrap()).is_ok() {
+                    info!("OpenBIOS detected");
+                    config.open_bios_detected = true;
+                }
             }
         }
         info!("Bios MD5: {}",bios.md5);
@@ -224,7 +228,7 @@ impl Emulator {
         let mdec_in = Rc::new(RefCell::new(MDecIn::new(&mdec)));
         let mdec_out = Rc::new(RefCell::new(MDecOut::new(&mdec)));
         let gpu = Rc::new(RefCell::new(GPU::new(&config,renderer)));
-        let cdrom = Rc::new(RefCell::new(CDRom::new()));
+        let cdrom = Rc::new(RefCell::new(CDRom::new(&config)));
         let spu = Rc::new(RefCell::new(Spu::new(AdpcmInterpolation::default())));
         let pio = Rc::new(RefCell::new(DummyDMAChannel {}));
         let otc = Rc::new(RefCell::new(DummyDMAChannel {}));

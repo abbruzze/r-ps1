@@ -935,8 +935,23 @@ impl GPU {
         st |= (self.ready_bits.ready_to_receive_dma_block as u32) << 28;
         st |= (self.dma_direction as u32) << 29;
 
-        let mut bit31 = 1;
-        if self.display_config.field == InterlaceField::Even || self.raster.v_blank {
+        /*
+        Bit 31: Drawing even/odd lines in interlace mode (0=Even or Vblank, 1=Odd)
+
+        In interlaced mode, while a field is being displayed (reported by GPUSTAT.13),
+        the GPU is drawing the *other* field: bit 31 must therefore be the complement
+        of bit 13. Software detects a field change by looking for the two bits being
+        in opposite states, so keeping them equal makes such a wait loop spin forever
+        (this is what happened with OpenBIOS' shell waitVSync).
+        The bit is always 0 during vblank.
+         */
+        let mut bit31 = if self.display_config.interlaced {
+            // interlaced: complement of the currently displayed field
+            (self.display_config.field == InterlaceField::Even) as u32
+        } else {
+            (self.display_config.field != InterlaceField::Even) as u32
+        };
+        if self.raster.v_blank {
             bit31 = 0;
         }
 

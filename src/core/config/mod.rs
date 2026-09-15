@@ -536,6 +536,8 @@ pub struct Config {
     pub load_slot: Option<usize>,
     pub disc_path: Option<String>,
     pub bios_path: Option<String>,
+    #[serde(skip)]
+    pub open_bios_detected: bool,
     pub region_policy: RegionPolicyConfig,
     pub controllers: ControllersConfig,
     pub audio_config: AudioConfig,

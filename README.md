@@ -37,9 +37,9 @@ My first Rust development after years of Scala and OO projects, it was not a sim
 - Save states
 
 ## Bios
-The emulator needs a BIOS image to run.
-Unfortunately, the current implementation does not work with [OpenBIOS](https://pcsx-redux.consoledev.net/openbios/).
-So you have to use one of the official BIOS images: below a list of official ones with auto region discovery based on MD5:
+The emulator needs a BIOS image to run.</br>
+You can use an open source one as [OpenBIOS](https://pcsx-redux.consoledev.net/openbios/).</br>
+Most of the games I have tested used an official BIOS image: below a list of official ones with auto region discovery based on MD5:
 
 | Redump Name | Region | Date | MD5 |
 |---|---|---|---|
