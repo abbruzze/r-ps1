@@ -56,7 +56,10 @@ impl MemoryCard {
             if let Some(file_name) = self.file_name.as_ref() {
                 let mut file = File::create(file_name).unwrap();
                 match file.write_all(&self.memory) {
-                    Ok(_) => info!("Memory card snapshot {} saved",file_name),
+                    Ok(_) => {
+                        self.modified = false;
+                        info!("Memory card snapshot {} saved",file_name)
+                    }
                     Err(e) => warn!("Error writing memory card snapshot {}: {}",file_name,e),
                 }
             }
@@ -88,7 +91,7 @@ impl MemoryCard {
         if self.bytes_count > 127 {
             return (0xFF,true)
         }
-        let byte = self.memory[(self.sector_number << 7) as usize + self.bytes_count]; // 1 sector = 128 bytes
+        let byte = self.memory[((self.sector_number as usize) << 7) + self.bytes_count]; // 1 sector = 128 bytes
         self.bytes_count += 1;
         self.checksum ^= byte;
         (byte,self.bytes_count == 128)
@@ -102,7 +105,7 @@ impl MemoryCard {
         // Bit3=1 is indicating that the directory wasn't read yet (allowing to sense memory card changes).
         // For some strange reason, bit3 is NOT reset when reading from the card, but rather when writing to it.
         self.flag &= !(1 << 3);
-        self.memory[(self.sector_number << 7) as usize + self.bytes_count] = byte;
+        self.memory[((self.sector_number as usize) << 7) + self.bytes_count] = byte;
         self.bytes_count += 1;
         self.checksum ^= byte;
         self.modified = true;

@@ -937,6 +937,14 @@ impl Bus {
         self.main_ram[address as usize..(address as usize + bin.len() )].copy_from_slice(&bin);
     }
 
+    /// The RAM fast path is valid only for KUSEG (any mode) and KSEG0/KSEG1 (kernel mode only).
+    /// Other segments (0x2xxxxxxx-0x7xxxxxxx, KSEG2) are unmapped and must go through the slow path.
+    #[inline(always)]
+    fn is_ram_fast_path_allowed(&self, address: u32) -> bool {
+        let msb = address >> 29;
+        msb == 0 || ((msb & 0b110) == 0b100 && self.cop0.is_in_kernel_mode())
+    }
+
     #[inline(never)]
     fn read_slow<const SIZE: usize>(&mut self, address: u32, is_fetching: bool) -> ReadMemoryAccess {
         // get address's info
@@ -1009,9 +1017,9 @@ impl Bus {
             // Expansion 2 ===============================================================================
             MemorySection::ExpansionRegion2 => {
                 let (value,penalty) = match SIZE {
-                    8 => (0xFF,EXP1_8_ACCESS_CYCLES),
-                    16 => (0xFFFF,EXP1_16_ACCESS_CYCLES),
-                    32 => (0xFFFFFFFF,EXP1_32_ACCESS_CYCLES),
+                    8 => (0xFF,EXP2_8_ACCESS_CYCLES),
+                    16 => (0xFFFF,EXP2_16_ACCESS_CYCLES),
+                    32 => (0xFFFFFFFF,EXP2_32_ACCESS_CYCLES),
                     _ => (0,0),
                 };
                 ReadMemoryAccess::Read(value,penalty)
@@ -1019,9 +1027,9 @@ impl Bus {
             // Expansion 3 ===============================================================================
             MemorySection::ExpansionRegion3 => {
                 let (value,penalty) = match SIZE {
-                    8 => (0xFF,EXP1_8_ACCESS_CYCLES),
-                    16 => (0xFFFF,EXP1_16_ACCESS_CYCLES),
-                    32 => (0xFFFFFFFF,EXP1_32_ACCESS_CYCLES),
+                    8 => (0xFF,EXP3_8_ACCESS_CYCLES),
+                    16 => (0xFFFF,EXP3_16_ACCESS_CYCLES),
+                    32 => (0xFFFFFFFF,EXP3_32_ACCESS_CYCLES),
                     _ => (0,0),
                 };
                 ReadMemoryAccess::Read(value,penalty)
@@ -1045,7 +1053,7 @@ impl Bus {
             debug!("Memory write<{SIZE}>({:?}/{:?}): address={:08X} value={:08X}",segment,section,address,value);
         }
         // check KSEG access in user mode
-        if segment == MemorySegment::KUSEG && !self.cop0.is_in_kernel_mode() {
+        if segment != MemorySegment::KUSEG && !self.cop0.is_in_kernel_mode() {
             return WriteMemoryAccess::MemoryError
         }
 
@@ -1159,7 +1167,7 @@ impl Memory for Bus {
         // ===== FAST PATH: RAM (covers KUSEG 0x00000000, KSEG0 0x80000000, KSEG1 0xA0000000) =====
         // Strip top 3 bits to get physical address, then check if it's in RAM range
         let physical = address & 0x1FFF_FFFF;
-        if physical < 0x0080_0000 {
+        if physical < 0x0080_0000 && self.is_ram_fast_path_allowed(address) {
             // RAM mirror: 2MB mirrored in first 8MB
             let ram_offset = (physical & 0x001F_FFFF) as usize;
             let value = unsafe {
@@ -1197,7 +1205,7 @@ impl Memory for Bus {
         };
         // ===== FAST PATH: RAM =====
         let physical = address & 0x1FFF_FFFF;
-        if physical < 0x0080_0000 {
+        if physical < 0x0080_0000 && self.is_ram_fast_path_allowed(address) {
             let ram_offset = (physical & 0x001F_FFFF) as usize;
             unsafe {
                 match SIZE {

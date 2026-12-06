@@ -282,7 +282,8 @@ impl Track {
                 buffer.fill(0);
             }
             TrackType::Data(_,_) => {
-                todo!("fill fake data sector");
+                buffer.fill(0);
+                //todo!("fill fake data sector");
             }
         }
     }
