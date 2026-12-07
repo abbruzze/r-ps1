@@ -277,6 +277,8 @@ impl ControlRegisters {
 }
 
 impl DmaDevice for Spu {
+    const DMA_CYCLES_PER_WORD: usize = 4;
+
     fn is_dma_ready(&self) -> bool {
         true
     }
@@ -294,10 +296,6 @@ impl DmaDevice for Spu {
         let low_halfword = self.read_data_port() as u32;
         let high_halfword = self.read_data_port() as u32;
         low_halfword | (high_halfword << 16)
-    }
-
-    fn dma_cycles_per_word(&self) -> usize {
-        4
     }
 }
 

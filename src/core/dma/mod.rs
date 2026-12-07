@@ -1,12 +1,14 @@
 use crate::core::Resettable;
+use crate::core::cdrom::CDRom;
 use crate::core::clock::Clock;
+use crate::core::gpu::GPU;
 use crate::core::interrupt::{InterruptType, IrqHandler};
+use crate::core::mdec::MDec;
 use crate::core::memory::bus::Bus;
 use crate::core::memory::{Memory, ReadMemoryAccess, WriteMemoryAccess};
 use crate::core::snapshot::SnapshotAware;
+use crate::core::spu::Spu;
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
-use std::rc::Rc;
 use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +33,8 @@ struct DMAChannelState {
 }
 
 pub trait DmaDevice {
+    // tells how many cpu cycles are needed to transfer one word
+    const DMA_CYCLES_PER_WORD: usize = 1;
     // true if device is ready for DMA transfer
     fn is_dma_ready(&self) -> bool;
     // true if device requests a word now
@@ -39,21 +43,97 @@ pub trait DmaDevice {
     fn dma_write(&mut self, word: u32,clock:&mut Clock,irq_handler:&mut IrqHandler);
     // device -> RAM
     fn dma_read(&mut self) -> u32;
-    // tells how many cpu cycles are needed to transfer one word
-    fn dma_cycles_per_word(&self) -> usize {
-        1
+}
+
+/// Device attached to a DMA channel.
+/// The channel stores only this identifier: the actual device is supplied at transfer time through [`DmaCtx`],
+/// so no shared ownership (`Rc<RefCell<..>>`) is needed between the DMA controller and the devices.
+#[derive(Debug,Copy,Clone,PartialEq,Eq)]
+enum DmaPort {
+    MDecIn,
+    MDecOut,
+    Gpu,
+    CdRom,
+    Spu,
+    Pio,
+    Otc,
+}
+
+impl DmaPort {
+    const CHANNELS: [DmaPort; 7] = [DmaPort::MDecIn, DmaPort::MDecOut, DmaPort::Gpu, DmaPort::CdRom, DmaPort::Spu, DmaPort::Pio, DmaPort::Otc];
+
+    #[inline(always)]
+    fn from_channel(channel: usize) -> Self {
+        Self::CHANNELS[channel]
+    }
+
+    fn cycles_per_word(self) -> usize {
+        match self {
+            DmaPort::Gpu => <GPU as DmaDevice>::DMA_CYCLES_PER_WORD,
+            DmaPort::CdRom => <CDRom as DmaDevice>::DMA_CYCLES_PER_WORD,
+            DmaPort::Spu => <Spu as DmaDevice>::DMA_CYCLES_PER_WORD,
+            DmaPort::MDecIn | DmaPort::MDecOut | DmaPort::Pio | DmaPort::Otc => 1,
+        }
     }
 }
 
-pub struct DummyDMAChannel {}
-impl DmaDevice for DummyDMAChannel {
-    fn is_dma_ready(&self) -> bool { true }
-    fn dma_request(&self) -> bool {
-        true
+/// Everything a DMA transfer needs, borrowed for the duration of the transfer only.
+/// Each field is a distinct `&mut`, so aliasing between the controller and the devices is checked at compile time.
+pub struct DmaCtx<'a> {
+    pub bus: &'a mut Bus,
+    pub gpu: &'a mut GPU,
+    pub cdrom: &'a mut CDRom,
+    pub spu: &'a mut Spu,
+    pub mdec: &'a mut MDec,
+}
+
+impl DmaCtx<'_> {
+    #[inline(always)]
+    fn is_dma_ready(&self, port: DmaPort) -> bool {
+        match port {
+            DmaPort::MDecIn => true,
+            DmaPort::MDecOut => self.mdec.data_out_request(),
+            DmaPort::Gpu => self.gpu.is_dma_ready(),
+            DmaPort::CdRom => self.cdrom.is_dma_ready(),
+            DmaPort::Spu => self.spu.is_dma_ready(),
+            DmaPort::Pio | DmaPort::Otc => true,
+        }
     }
-    fn dma_write(&mut self, _word: u32,_clock:&mut Clock,_irq_handler:&mut IrqHandler) {}
-    fn dma_read(&mut self) -> u32 {
-        0
+
+    #[inline(always)]
+    fn dma_request(&self, port: DmaPort) -> bool {
+        match port {
+            DmaPort::MDecIn => true,
+            DmaPort::MDecOut => self.mdec.data_out_request(),
+            DmaPort::Gpu => self.gpu.dma_request(),
+            DmaPort::CdRom => self.cdrom.dma_request(),
+            DmaPort::Spu => self.spu.dma_request(),
+            DmaPort::Pio | DmaPort::Otc => true,
+        }
+    }
+
+    #[inline(always)]
+    fn dma_write(&mut self, port: DmaPort, word: u32, irq_handler: &mut IrqHandler) {
+        match port {
+            DmaPort::MDecIn => self.mdec.write_command(word),
+            DmaPort::MDecOut => {}
+            DmaPort::Gpu => self.gpu.dma_write(word, self.bus.get_clock_mut(), irq_handler),
+            DmaPort::CdRom => self.cdrom.dma_write(word, self.bus.get_clock_mut(), irq_handler),
+            DmaPort::Spu => self.spu.dma_write(word, self.bus.get_clock_mut(), irq_handler),
+            DmaPort::Pio | DmaPort::Otc => {}
+        }
+    }
+
+    #[inline(always)]
+    fn dma_read(&mut self, port: DmaPort) -> u32 {
+        match port {
+            DmaPort::MDecIn => 0,
+            DmaPort::MDecOut => self.mdec.read_data(),
+            DmaPort::Gpu => self.gpu.dma_read(),
+            DmaPort::CdRom => self.cdrom.dma_read(),
+            DmaPort::Spu => self.spu.dma_read(),
+            DmaPort::Pio | DmaPort::Otc => 0,
+        }
     }
 }
 
@@ -167,7 +247,7 @@ struct DMAChannel {
     chcr: u32,
     enabled: bool,
     bus_error: bool,
-    device: Rc<RefCell<dyn DmaDevice>>,
+    port: DmaPort,
     sync_mode: SyncMode,
     transfer_direction: TransferDirection,
     pub remaining_words: u32,
@@ -202,7 +282,8 @@ impl Resettable for DMAChannel {
 }
 
 impl DMAChannel {
-    fn new(id:usize,device: &Rc<RefCell<dyn DmaDevice>>) -> DMAChannel {
+    fn new(id:usize) -> DMAChannel {
+        let port = DmaPort::from_channel(id);
         DMAChannel {
             id,
             madr: 0,
@@ -211,7 +292,7 @@ impl DMAChannel {
             chcr: 0,
             enabled: false,
             bus_error: false,
-            device: device.clone(),
+            port,
             sync_mode: SyncMode::Slice,
             transfer_direction: TransferDirection::DeviceToRAM,
             remaining_words: 0,
@@ -221,7 +302,7 @@ impl DMAChannel {
             chopping_window_cycles: 0,
             linked_list_header: None,
             header_in_a_row_count: 0,
-            cycles_per_word: device.borrow().dma_cycles_per_word(),
+            cycles_per_word: port.cycles_per_word(),
         }
     }
 
@@ -243,7 +324,7 @@ impl DMAChannel {
         self.linked_list_header = None;
     }
 
-    fn do_dma(&mut self,bus: &mut Bus,irq_handler:&mut IrqHandler) -> DMAResult {
+    fn do_dma(&mut self,ctx: &mut DmaCtx,irq_handler:&mut IrqHandler) -> DMAResult {
         // chcr: Bit 28 is automatically cleared upon BEGIN of the transfer, this bit needs to be set only in SyncMode=0 (setting it in other SyncModes would force the first block to be transferred instantly without DREQ, which isn't desired).
         if self.chcr & (1 << 28) != 0 {
             self.chcr &= !(1 << 28);
@@ -256,7 +337,7 @@ impl DMAChannel {
                 }
                 if self.id == 6 {
                     if matches!(self.transfer_direction,TransferDirection::DeviceToRAM) {
-                        self.do_dma_channel6_ot(bus)
+                        self.do_dma_channel6_ot(ctx.bus)
                     }
                     else {
                         warn!("DMA OT wrong direction (RAM->DEVICE)");
@@ -265,7 +346,7 @@ impl DMAChannel {
 
                 }
                 else {
-                    self.do_dma_manual(bus,irq_handler)
+                    self.do_dma_manual(ctx,irq_handler)
                 }
             }
             SyncMode::Slice => {
@@ -273,14 +354,14 @@ impl DMAChannel {
                 if !self.is_active() { // the transfer is not active anymore
                     return DMAResult::BlockFinished(true,0);
                 }
-                self.do_dma_slice(bus,irq_handler)
+                self.do_dma_slice(ctx,irq_handler)
             },
             SyncMode::LinkedList | SyncMode::Reserved => {
                 // verify if someone stopped the transfer
                 if !self.is_active() { // the transfer is not active anymore
                     return DMAResult::Finished;
                 }
-                self.do_dma_linked_list(bus,irq_handler)
+                self.do_dma_linked_list(ctx,irq_handler)
             },
         }
     }
@@ -313,7 +394,7 @@ impl DMAChannel {
             DMAResult::InProgress
         }
     }
-    fn do_dma_manual(&mut self, bus: &mut Bus,irq_handler:&mut IrqHandler) -> DMAResult {
+    fn do_dma_manual(&mut self, ctx: &mut DmaCtx,irq_handler:&mut IrqHandler) -> DMAResult {
         let chopping = (self.chcr & 0x100) != 0;
         if chopping {
             if self.chopping_window_words == 0 {
@@ -326,7 +407,7 @@ impl DMAChannel {
                 }
             }
         }
-        if !self.dma_read_write_word(bus,irq_handler) {
+        if !self.dma_read_write_word(ctx,irq_handler) {
             return DMAResult::LeaveBus;
         }
         self.remaining_words = self.remaining_words.wrapping_sub(1);
@@ -351,10 +432,8 @@ impl DMAChannel {
     }
 
     #[inline(always)]
-    fn dma_read_write_word(&mut self, bus: &mut Bus,irq_handler:&mut IrqHandler) -> bool  {
-        let mut dma_device = self.device.borrow_mut();
-
-        if !dma_device.is_dma_ready() {
+    fn dma_read_write_word(&mut self, ctx: &mut DmaCtx,irq_handler:&mut IrqHandler) -> bool  {
+        if !ctx.is_dma_ready(self.port) {
             return false;
         }
         let target = self.madr;
@@ -362,8 +441,8 @@ impl DMAChannel {
         self.madr &= 0xFF_FFFC;
         match self.transfer_direction {
             TransferDirection::DeviceToRAM => {
-                let device_read = dma_device.dma_read();
-                match bus.write::<32>(target, device_read) {
+                let device_read = ctx.dma_read(self.port);
+                match ctx.bus.write::<32>(target, device_read) {
                     WriteMemoryAccess::Write(_) => {}
                     _ => {
                         warn!("DMA Bus error while accessing address {:08X}",target);
@@ -372,8 +451,8 @@ impl DMAChannel {
                 }
             }
             TransferDirection::RAMToDevice => {
-                match bus.read::<32>(target, false) {
-                    ReadMemoryAccess::Read(mem_read,_) => dma_device.dma_write(mem_read,bus.get_clock_mut(),irq_handler),
+                match ctx.bus.read::<32>(target, false) {
+                    ReadMemoryAccess::Read(mem_read,_) => ctx.dma_write(self.port,mem_read,irq_handler),
                     _ => {
                         warn!("DMA Bus error while accessing address {:08X}",target);
                         self.bus_error = true
@@ -383,10 +462,10 @@ impl DMAChannel {
         }
         true
     }
-    fn do_dma_slice(&mut self, bus: &mut Bus,irq_handler:&mut IrqHandler) -> DMAResult {
+    fn do_dma_slice(&mut self, ctx: &mut DmaCtx,irq_handler:&mut IrqHandler) -> DMAResult {
         if self.waiting_next_block {
             // check if device has another block available
-            if self.device.borrow().dma_request() {
+            if ctx.dma_request(self.port) {
                 self.waiting_next_block = false;
             }
             else {
@@ -396,7 +475,7 @@ impl DMAChannel {
         }
 
         while self.remaining_words > 0 {
-            if !self.dma_read_write_word(bus,irq_handler) {
+            if !self.dma_read_write_word(ctx,irq_handler) {
                 return DMAResult::LeaveBus;
             }
             self.remaining_words = self.remaining_words.wrapping_sub(1);
@@ -413,19 +492,19 @@ impl DMAChannel {
             DMAResult::BlockFinished(false,(self.bcr & 0xFFFF) as usize)
         }
     }
-    fn do_dma_linked_list(&mut self, bus: &mut Bus,irq_handler:&mut IrqHandler) -> DMAResult {
+    fn do_dma_linked_list(&mut self, ctx: &mut DmaCtx,irq_handler:&mut IrqHandler) -> DMAResult {
         if !matches!(self.transfer_direction,TransferDirection::RAMToDevice) {
             warn!("DMA linked list set transfer to Device->RAM");
             return DMAResult::Finished;
         }
-        if !self.device.borrow().is_dma_ready() {
+        if !ctx.is_dma_ready(self.port) {
             return DMAResult::LeaveBus;
         }
         let target = self.madr;
         self.madr = if (self.chcr & 2) == 0 { self.madr.wrapping_add(4) } else { self.madr.wrapping_sub(4) };
         self.madr &= 0xFF_FFFC;
 
-        let word = match bus.read::<32>(target, false) {
+        let word = match ctx.bus.read::<32>(target, false) {
             ReadMemoryAccess::Read(mem_read,_) => mem_read,
             _ => {
                 self.bus_error = true;
@@ -469,7 +548,7 @@ impl DMAChannel {
         else {
             self.header_in_a_row_count = 0;
             // send word to device
-            self.device.borrow_mut().dma_write(word,bus.get_clock_mut(),irq_handler);
+            ctx.dma_write(self.port,word,irq_handler);
             self.linked_list_header = Some((next_node_address, extra_words - 1));
             DMAResult::LeaveBus
         }
@@ -484,7 +563,7 @@ impl DMAChannel {
     Bit 24 is automatically cleared upon COMPLETION of the transfer, this bit must be always set for all SyncModes when starting a transfer.
      */
     #[inline(always)]
-    fn is_ready(&self) -> bool {
+    fn is_ready(&self,ctx: &DmaCtx) -> bool {
         let active = self.is_active();
         let trigger = (self.chcr & (1 << 28)) != 0;
 
@@ -494,7 +573,7 @@ impl DMAChannel {
             SyncMode::LinkedList | SyncMode::Reserved => active
         };
 
-        self.enabled & ready && self.device.borrow().is_dma_ready()
+        self.enabled & ready && ctx.is_dma_ready(self.port)
     }
 
     fn read_madr(&self) -> u32 {
@@ -735,9 +814,9 @@ impl Resettable for DMAController {
 }
 
 impl DMAController {
-    pub fn new(devices:&[Rc<RefCell<dyn DmaDevice>>;7]) -> Self {
+    pub fn new() -> Self {
         Self {
-            channels: std::array::from_fn(|i| DMAChannel::new(i,&devices[i].clone())),
+            channels: std::array::from_fn(DMAChannel::new),
             dpcr: 0x07654321,
             dpcr_changed: false,
             chcr_changed: false,
@@ -901,30 +980,39 @@ impl DMAController {
         self.reg_fc = value;
     }
 
-    pub fn do_dma_for_cpu_cycles(&mut self,mut cpu_cycles:usize,bus:&mut Bus,irq_handler:&mut IrqHandler) -> bool {
+    /// First half of a DMA step: it handles the cases that don't need to access any device.
+    /// Returns `Some(dma_in_progress)` if the step is completed, `None` if [`Self::do_dma_for_cpu_cycles`] must be called.
+    /// Splitting the step lets the caller build the [`DmaCtx`] only when a transfer can really happen.
+    #[inline(always)]
+    pub fn consume_pending_cycles(&mut self,cpu_cycles:usize) -> Option<bool> {
         if self.dma_pending_cycles > 0 {
             self.dma_pending_cycles = self.dma_pending_cycles.saturating_sub(cpu_cycles);
             if self.dma_pending_cycles > 0 {
-                return true;
+                return Some(true);
             }
         }
+        if !self.dma_enabled {
+            return Some(false);
+        }
+        None
+    }
 
+    /// Second half of a DMA step: must be called only when [`Self::consume_pending_cycles`] returned `None`.
+    pub fn do_dma_for_cpu_cycles(&mut self,mut cpu_cycles:usize,ctx:&mut DmaCtx,irq_handler:&mut IrqHandler) -> bool {
         let mut dma_in_progress = false;
-        
-        if self.dma_enabled {
-            while cpu_cycles > 0 {
-                let (dma, cycles_done) = self.do_dma(bus, irq_handler);
-                dma_in_progress |= dma;
-                if cpu_cycles >= cycles_done {
-                    cpu_cycles -= cycles_done;
-                }
-                else {
-                    self.dma_pending_cycles = cycles_done - cpu_cycles;
-                    break;
-                }
-                if self.dma_in_progress_on_channel.is_none() {
-                    break; // if no channel is in progress, exit, because nothing can happen to change dma settings
-                }
+
+        while cpu_cycles > 0 {
+            let (dma, cycles_done) = self.do_dma(ctx, irq_handler);
+            dma_in_progress |= dma;
+            if cpu_cycles >= cycles_done {
+                cpu_cycles -= cycles_done;
+            }
+            else {
+                self.dma_pending_cycles = cycles_done - cpu_cycles;
+                break;
+            }
+            if self.dma_in_progress_on_channel.is_none() {
+                break; // if no channel is in progress, exit, because nothing can happen to change dma settings
             }
         }
         dma_in_progress
@@ -935,7 +1023,7 @@ impl DMAController {
     }
 
     #[inline(always)]
-    fn do_dma(&mut self,bus:&mut Bus,irq_handler:&mut IrqHandler) -> (bool,usize) {
+    fn do_dma(&mut self,ctx:&mut DmaCtx,irq_handler:&mut IrqHandler) -> (bool,usize) {
         let mut dma_cycles = 1;
         let channel_in_progress = match self.dma_in_progress_on_channel {
             Some(channel_in_progress) if !self.is_changed() => channel_in_progress,
@@ -950,7 +1038,7 @@ impl DMAController {
                         //return false;
                         continue; // TODO
                     }
-                    if self.channels[channel].is_ready() {
+                    if self.channels[channel].is_ready(ctx) {
                         dma_cycles = self.channels[channel].get_cycles_per_word();
                         channel_found = Some(channel);
                         debug!("DMA found channel to activate: #{channel} mode={:?} words={} blocks={}",self.channels[channel].sync_mode,self.channels[channel].remaining_words,self.channels[channel].remaining_blocks);
@@ -967,7 +1055,7 @@ impl DMAController {
         };
 
         // do_dma
-        let dma_result = self.channels[channel_in_progress].do_dma(bus,irq_handler);
+        let dma_result = self.channels[channel_in_progress].do_dma(ctx,irq_handler);
         // check bus error
         if self.channels[channel_in_progress].get_bus_error() {
             self.set_bus_error();
@@ -1004,4 +1092,40 @@ impl DMAController {
     }
 
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channels_are_mapped_to_the_right_port() {
+        let expected = [DmaPort::MDecIn, DmaPort::MDecOut, DmaPort::Gpu, DmaPort::CdRom, DmaPort::Spu, DmaPort::Pio, DmaPort::Otc];
+        for (id, port) in expected.iter().enumerate() {
+            assert_eq!(channel_port(id), *port);
+        }
+    }
+
+    #[test]
+    fn cycles_per_word_match_previous_device_values() {
+        // values previously returned by DmaDevice::dma_cycles_per_word
+        let expected = [1, 1, 1, 1, 4, 1, 1];
+        let controller = DMAController::new();
+        for (id, cycles) in expected.iter().enumerate() {
+            assert_eq!(controller.channels[id].get_cycles_per_word(), *cycles, "channel #{id}");
+        }
+    }
+
+    #[test]
+    fn disabled_controller_does_not_need_devices() {
+        let mut controller = DMAController::new();
+        assert_eq!(controller.consume_pending_cycles(10), Some(false));
+        controller.dma_pending_cycles = 5;
+        assert_eq!(controller.consume_pending_cycles(2), Some(true));
+        assert_eq!(controller.dma_pending_cycles, 3);
+    }
+
+    fn channel_port(id: usize) -> DmaPort {
+        DMAChannel::new(id).port
+    }
 }

@@ -306,6 +306,8 @@ impl SnapshotAware for CDRom {
 }
 
 impl DmaDevice for CDRom {
+    const DMA_CYCLES_PER_WORD: usize = 1; // should be 24
+
     fn is_dma_ready(&self) -> bool {
         !self.data_buffer.is_empty()
     }
@@ -318,9 +320,6 @@ impl DmaDevice for CDRom {
     fn dma_read(&mut self) -> u32 {
         //info!("CDROM dma read");
         self.read_2::<32>()
-    }
-    fn dma_cycles_per_word(&self) -> usize {
-        1 // should be 24
     }
 }
 

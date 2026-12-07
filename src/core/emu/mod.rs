@@ -11,10 +11,10 @@ use crate::core::controllers::MouseInfo;
 use crate::core::cpu::{Cpu, CpuState, disassembler};
 use crate::core::debugger::{BreakPoints, DebuggerCommand};
 use crate::core::debugger::{DebuggerResponse, RunMode};
-use crate::core::dma::{DMAController, DmaDevice, DummyDMAChannel};
+use crate::core::dma::{DMAController, DmaCtx};
 use crate::core::gpu::{GPU, VideoMode};
 use crate::core::interrupt::{IrqHandler, IrqHandlerState};
-use crate::core::mdec::{MDec, MDecIn, MDecOut};
+use crate::core::mdec::MDec;
 use crate::core::memory::bus::{Bus, BusState};
 use crate::core::memory::{ArrayMemory, BIOS_LEN, Memory, ReadMemoryAccess};
 use crate::core::snapshot::{SnapshotAware, SnapshotManager};
@@ -91,6 +91,7 @@ pub struct Emulator {
     cdrom: Rc<RefCell<CDRom>>,
     dma: Rc<RefCell<DMAController>>,
     spu: Rc<RefCell<Spu>>,
+    mdec: Rc<RefCell<MDec>>,
     audio_device: Option<Box<dyn AudioDevice>>,
     just_entered_in_step_mode: bool,
     last_cycles: usize,
@@ -225,25 +226,11 @@ impl Emulator {
         let mouse_acc = renderer.get_mouse_accumulator();
 
         let mdec = Rc::new(RefCell::new(MDec::new()));
-        let mdec_in = Rc::new(RefCell::new(MDecIn::new(&mdec)));
-        let mdec_out = Rc::new(RefCell::new(MDecOut::new(&mdec)));
         let gpu = Rc::new(RefCell::new(GPU::new(&config,renderer)));
         let cdrom = Rc::new(RefCell::new(CDRom::new(&config)));
         let spu = Rc::new(RefCell::new(Spu::new(AdpcmInterpolation::default())));
-        let pio = Rc::new(RefCell::new(DummyDMAChannel {}));
-        let otc = Rc::new(RefCell::new(DummyDMAChannel {}));
-        
-        let devices = [
-            mdec_in as Rc<RefCell<dyn DmaDevice>>,
-            mdec_out,
-            gpu.clone(),
-            cdrom.clone(),
-            spu.clone(),
-            pio,
-            otc
-        ];
-        
-        let dma = Rc::new(RefCell::new(DMAController::new(&devices)));
+
+        let dma = Rc::new(RefCell::new(DMAController::new()));
         let bus = Bus::new(ClockConfig::NTSC,&config,bios,&dma,&gpu,&cdrom,&mdec,&spu);
         let emu_home = config.emu_home.as_ref().unwrap().clone().join("snapshot");
 
@@ -253,6 +240,7 @@ impl Emulator {
             cdrom,
             dma,
             spu,
+            mdec,
             audio_device: None,
             just_entered_in_step_mode: false,
             last_cycles: 0,
@@ -475,7 +463,7 @@ impl Emulator {
                 self.last_cycles = self.cpu.execute_next_instruction(&mut self.bus,self.dma_in_progress);
 
                 // DMA
-                self.dma_in_progress = self.dma.borrow_mut().do_dma_for_cpu_cycles(self.last_cycles, &mut self.bus,&mut self.irq_handler);
+                self.dma_in_progress = self.step_dma();
 
                 // IRQs
                 self.irq_handler.forward_to_controller(&mut self.bus);
@@ -493,6 +481,29 @@ impl Emulator {
             }
             self.irq_handler.forward_to_controller(&mut self.bus);
         }
+    }
+
+    /// Runs the DMA for the cycles consumed by the last CPU instruction.
+    /// The devices are borrowed only here, for the duration of the transfer, and handed to the DMA as disjoint `&mut`
+    /// inside a `DmaCtx`: the DMA controller doesn't hold any reference to them.
+    #[inline(always)]
+    fn step_dma(&mut self) -> bool {
+        let mut dma = self.dma.borrow_mut();
+        if let Some(dma_in_progress) = dma.consume_pending_cycles(self.last_cycles) {
+            return dma_in_progress;
+        }
+        let mut gpu = self.gpu.borrow_mut();
+        let mut cdrom = self.cdrom.borrow_mut();
+        let mut spu = self.spu.borrow_mut();
+        let mut mdec = self.mdec.borrow_mut();
+        let mut ctx = DmaCtx {
+            bus: &mut self.bus,
+            gpu: &mut gpu,
+            cdrom: &mut cdrom,
+            spu: &mut spu,
+            mdec: &mut mdec,
+        };
+        dma.do_dma_for_cpu_cycles(self.last_cycles, &mut ctx, &mut self.irq_handler)
     }
 
     fn process_event(&mut self,event: Event) {

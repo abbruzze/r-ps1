@@ -3,15 +3,10 @@
 //! Implementation largely based on <https://psx-spx.consoledev.net/macroblockdecodermdec/>
 
 use crate::core::Resettable;
-use crate::core::clock::Clock;
-use crate::core::dma::DmaDevice;
-use crate::core::interrupt::IrqHandler;
 use crate::core::snapshot::SnapshotAware;
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::mem;
-use std::rc::Rc;
 use tracing::debug;
 /*
 pub const ZIG_ZAG: &[u8; 64] = &[
@@ -117,54 +112,6 @@ impl Default for Buffers {
             color_out_buffer: [Color::default(); 256],
             mono_out_buffer: [0; 64],
         }
-    }
-}
-
-pub struct MDecIn {
-    mdec: Rc<RefCell<MDec>>,
-}
-
-impl MDecIn {
-    pub fn new(mdec: &Rc<RefCell<MDec>>) -> Self {
-        Self { mdec: mdec.clone() }
-    }
-}
-
-impl DmaDevice for MDecIn {
-    fn is_dma_ready(&self) -> bool {
-        true
-    }
-    fn dma_request(&self) -> bool {
-        true
-    }
-    fn dma_write(&mut self, word: u32, _clock: &mut Clock, _irq_handler: &mut IrqHandler) {
-        self.mdec.borrow_mut().write_command(word);
-    }
-    fn dma_read(&mut self) -> u32 {
-        0
-    }
-}
-
-pub struct MDecOut {
-    mdec: Rc<RefCell<MDec>>,
-}
-
-impl MDecOut {
-    pub fn new(mdec: &Rc<RefCell<MDec>>) -> Self {
-        Self { mdec: mdec.clone() }
-    }
-}
-
-impl DmaDevice for MDecOut {
-    fn is_dma_ready(&self) -> bool {
-        self.mdec.borrow().data_out_request()
-    }
-    fn dma_request(&self) -> bool {
-        self.mdec.borrow().data_out_request()
-    }
-    fn dma_write(&mut self, _word: u32, _clock: &mut Clock, _irq_handler: &mut IrqHandler) {}
-    fn dma_read(&mut self) -> u32 {
-        self.mdec.borrow_mut().read_data()
     }
 }
 
