@@ -187,7 +187,7 @@ fn usb_controller_loop(config:Config,gui_event_tx:mpsc::Sender<GUIEvent>) {
             gilrs::Button::DPadLeft => Some(ControllerButton::Left),
             gilrs::Button::DPadRight => Some(ControllerButton::Right),
             gilrs::Button::DPadUp => Some(ControllerButton::Up),
-            gilrs::Button::DPadDown => Some(ControllerButton::Left),
+            gilrs::Button::DPadDown => Some(ControllerButton::Down),
             _ => None,
         }
     };

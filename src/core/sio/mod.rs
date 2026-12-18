@@ -10,8 +10,21 @@ use tracing::{debug, info, warn};
 
 // some attempts here...
 //const TX_RX_DATA_CYCLES : usize = 10; //(10 * CPU_CLOCK / 250_000) as u64; // 8 bit sent + 8 bit received at 250 kbps
-const ACK_TIMEOUT_CYCLES : u64 = 100;
-
+/*
+ /ACK arrives some time after the byte has been transferred (from DuckStation, measured by JaCzekanski):
+ ACK delay is ~338 ticks for controllers (DuckStation uses 450), memory cards respond faster, ~170 ticks.
+ The received byte is already in the RX FIFO when /ACK (and the IRQ) arrives.
+ */
+const PAD_ACK_DELAY_CYCLES : u64 = 450;
+const MEMCARD_ACK_DELAY_CYCLES : u64 = 170;
+/*
+ On hardware /ACK stays low for ~96 cycles only, and SIO_STAT.7 follows the line.
+ A game polling SIO_STAT.7 can miss such a short pulse when an interrupt arrives in between
+ (seen in Destruction Derby 2: pad transfers aborted at random bytes, the game pauses).
+ Like DuckStation, SIO_STAT.7 is latched instead: it stays set until SIO_STAT is read.
+ */
+// aborted pad transfers logged before throttling
+const ABORTED_TRANSFER_LOG_LIMIT : u64 = 10;
 /*
 SIO_TX_DATA Notes
 The hardware can hold (almost) 2 bytes in the TX direction (one being currently transferred, and, once when the start bit was sent, another byte can be stored in SIO_TX_DATA). When writing to SIO_TX_DATA, both SIO_STAT.0 and SIO_STAT.2 become zero.
@@ -34,12 +47,14 @@ pub struct SIO0 {
     selected_device: Option<u8>,
     irq: bool,
     ctrl: u16,
-    tx_data: VecDeque<(u8,u8)>, // data, device
+    tx_data: VecDeque<(u8,u8)>, // data, TXEN latched at write time (front = byte in transfer when !tx_idle)
     rx_fifo: VecDeque<u8>,
     tx_idle:bool,
     ack_asserted: bool,
     timer_target_timestamp: u64,
     response_cycles: Option<u64>,
+    // diagnostics only, not part of the snapshot
+    aborted_transfers: u64,
 }
 
 #[derive(Serialize,Deserialize)]
@@ -50,7 +65,7 @@ pub struct SIO0State {
     selected_device: Option<u8>,
     irq: bool,
     ctrl: u16,
-    tx_data: VecDeque<(u8,u8)>, // data, device
+    tx_data: VecDeque<(u8,u8)>, // data, TXEN latched at write time (front = byte in transfer when !tx_idle)
     rx_fifo: VecDeque<u8>,
     tx_idle:bool,
     ack_asserted: bool,
@@ -146,6 +161,7 @@ impl SIO0 {
             ack_asserted: false,
             timer_target_timestamp: 0,
             response_cycles: response_cycles.map(|rc| (rc * CPU_CLOCK / 250_000) as u64),
+            aborted_transfers: 0,
         }
     }
 
@@ -214,20 +230,26 @@ impl SIO0 {
     Bit 2 behaves differently on SIO0: when not set, incoming data will be ignored unless bit 1 is also set. When set, data will be received regardless of whether /CS is asserted, however bit 2 will be automatically cleared after a byte is received.
     Note that some emulators do not implement all SIO0 interrupts, as the kernel's controller driver only ever uses the DSR (/ACK) interrupt.
      */
-    pub fn write_ctrl(&mut self,value:u16) {
+    pub fn write_ctrl(&mut self,value:u16,clock:&mut Clock) {
         let prev_dtr_on = self.ctrl & 0x02 != 0;
 
         self.ctrl = value & !0x50;
         if (value & 0x10) != 0 {
+            // Acknowledge resets SIO_STAT bits 3,4,5,9 only: bit 7 (/ACK) is not affected
             self.irq = false;
             self.ctrl &= !0x10;
-            self.ack_asserted = false;
         }
 
         let dtr_on = self.ctrl & 0x02 != 0;
+        let device = ((value >> 13) & 1) as u8;
+
+        // /CS goes high on the previously selected device: an ACK still in flight is lost
+        if let Some(prev) = self.selected_device && (!dtr_on || prev != device) {
+            self.check_aborted_transfer(prev);
+            self.cancel_ack(clock);
+        }
 
         let new_selected_device = if dtr_on {
-            let device = ((value >> 13) & 1) as u8;
             if !prev_dtr_on || self.selected_device != Some(device) { // /CS -> high -> low
                 debug!("New device #{device} selected and reset");
                 self.controllers[device as usize].reset();
@@ -249,8 +271,15 @@ impl SIO0 {
         if (value & 0x40) != 0 {
             self.irq = false;
             self.write_mode(0x0C);
-            // self.rx_fifo.clear();
-            // self.tx_data.clear();
+            // Reset clears both FIFOs: stale RX bytes would misalign the next controller response.
+            // The pending transfer event is cancelled too, so it cannot complete on an empty TX FIFO.
+            self.rx_fifo.clear();
+            self.tx_data.clear();
+            clock.cancel(EventType::SIO0Byte);
+            if let Some(prev) = self.selected_device {
+                self.check_aborted_transfer(prev);
+            }
+            self.cancel_ack(clock);
             self.selected_device = None;
             self.tx_idle = true;
             // for controller in &mut self.controllers {
@@ -259,6 +288,9 @@ impl SIO0 {
             //self.ack_asserted = false;
             debug!("SIO0 reset");
         }
+
+        // a byte written while TXEN was off starts as soon as TXEN is set
+        self.try_start_transfer(clock);
 
         debug!("SI0 write_ctrl selected device: {:?} ctrl={:02X}",self.selected_device,value);
     }
@@ -272,18 +304,39 @@ impl SIO0 {
     (ie. if TXEN gets cleared after writing to SIO_TX_DATA, then the transfer may STILL start if the old latched TXEN value was set; this appears for SIO transfers in Wipeout 2097).
      */
     pub fn write_tx_data(&mut self,data:u8,clock:&mut Clock) {
-        debug!("SIO0 Writing data {:02X} sel={:?}",data,self.selected_device);
-        match self.selected_device {
-            Some(device) if (self.ctrl & 0x01) != 0 => {
-                if self.tx_data.len() < 2 {
-                    self.tx_data.push_back((data,device));
-                    self.reschedule(clock);
-                }
-                else {
-                    warn!("SIO0 TX FIFO overflow, discarding data {:02X}",data);
-                }
-            }
-            _ => {}
+        // the second field of a TX FIFO entry is the TXEN value latched at write time
+        let txen = (self.ctrl & 0x01) != 0;
+        debug!("SIO0 Writing data {:02X} sel={:?} txen={txen}",data,self.selected_device);
+        // the latched /ACK belongs to the previous byte
+        self.ack_asserted = false;
+        if self.tx_not_started_count() > 0 {
+            // Writing to this register while SIO_STAT.0=Busy causes the old value to be overwritten
+            let pending = self.tx_data.back_mut().unwrap();
+            debug!("SIO0 TX overwriting pending byte {:02X} with {:02X}",pending.0,data);
+            *pending = (data,txen as u8);
+        }
+        else {
+            self.tx_data.push_back((data,txen as u8));
+        }
+        self.try_start_transfer(clock);
+    }
+
+    /// Number of bytes written to TX_DATA whose transfer has not started yet (0 or 1).
+    /// When a transfer is in progress, its byte is the front of `tx_data`.
+    #[inline]
+    fn tx_not_started_count(&self) -> usize {
+        self.tx_data.len().saturating_sub(if self.tx_idle { 0 } else { 1 })
+    }
+
+    /// Starts the transfer of the next byte, if no transfer is in progress.
+    /// The transfer starts if the current TXEN value OR the latched TXEN value is set.
+    fn try_start_transfer(&mut self,clock:&mut Clock) {
+        if !self.tx_idle {
+            return;
+        }
+        let txen = (self.ctrl & 0x01) != 0;
+        if let Some(&(_,latched_txen)) = self.tx_data.front() && (txen || latched_txen != 0) {
+            self.reschedule(clock);
         }
     }
 
@@ -294,15 +347,16 @@ impl SIO0 {
             *cycles
         }
         else {
-            let factor = match self.mode & 3 {
-                0 => 1,
-                1 => 2,
+            // Reload Factor: 0 and 1 = MUL1 on SIO0, 2 = MUL16, 3 = MUL64
+            let factor : u64 = match self.mode & 3 {
+                0 | 1 => 1,
                 2 => 16,
                 3 => 64,
                 _ => unreachable!()
             };
-
-            (self.baud * factor / 2 * 10) as u64
+            // bit time = (Reload*Factor) AND NOT 1, at least 1 cycle; 8 bits per byte (0088h -> 1088 cycles)
+            let bit_cycles = ((self.baud as u64 * factor) & !1).max(1);
+            bit_cycles * 8
         };
 
         self.timer_target_timestamp = clock.current_time() + cycles;
@@ -311,38 +365,81 @@ impl SIO0 {
 
     pub fn on_event(&mut self,event:EventType,clock:&mut Clock,interrupt_handler:&mut IrqHandler) {
         match event {
-            EventType::SIO0Byte => self.on_tx_transmitted(clock,interrupt_handler),
-            EventType::SIO0Ack => self.on_ack_timeout(),
+            EventType::SIO0Byte => self.on_tx_transmitted(clock),
+            EventType::SIO0Ack => self.on_ack_event(interrupt_handler),
             _ => unreachable!()
         }
     }
 
-    fn on_ack_timeout(&mut self) {
-        self.ack_asserted = false;
-        debug!("SIO0 ack signal cleared");
-    }
-
-    fn on_tx_transmitted(&mut self,clock:&mut Clock,interrupt_handler:&mut IrqHandler) {
-        // complete transfer
-        let (tx_data,dev) = self.tx_data.pop_front().unwrap();
-        let rx_data = self.controllers[dev as usize].read_byte_after_command(tx_data);
-        debug!("SIO0 Transferred sel={:?} {:02X}, received {:02X}",dev,tx_data,rx_data);
-        self.ack_asserted = self.controllers[dev as usize].ack();
-        if self.ack_asserted {
-            clock.schedule(EventType::SIO0Ack,ACK_TIMEOUT_CYCLES);
-        }
-        if self.ack_asserted && (self.ctrl & (1 << 12)) != 0 { // DSR Interrupt Enable
+    /// /ACK arrives: SIO_STAT.7 is latched (cleared by reading SIO_STAT) and the IRQ is raised if enabled.
+    fn on_ack_event(&mut self,interrupt_handler:&mut IrqHandler) {
+        self.ack_asserted = true;
+        debug!("SIO0 ack signal asserted");
+        if (self.ctrl & (1 << 12)) != 0 { // DSR Interrupt Enable
             self.irq = true;
             interrupt_handler.set_irq(InterruptType::ControllerMemoryCard);
         }
-        self.rx_data(rx_data);
+    }
 
-        // clear RXEN after receiving a byte
-        self.ctrl &= !0x04;
-        self.tx_idle = self.tx_data.is_empty();
-        if !self.tx_idle {
-            self.reschedule(clock);
+    fn cancel_ack(&mut self,clock:&mut Clock) {
+        clock.cancel(EventType::SIO0Ack);
+        self.ack_asserted = false;
+    }
+
+    /// Logs (at warn level, throttled) a pad transfer interrupted by the game before the last byte:
+    /// usually the game did not get the /ACK it was waiting for.
+    fn check_aborted_transfer(&mut self,device:u8) {
+        let controller = &self.controllers[device as usize];
+        if controller.ack() && !controller.is_memory_card_selected() {
+            self.aborted_transfers += 1;
+            if self.aborted_transfers <= ABORTED_TRANSFER_LOG_LIMIT {
+                warn!("SIO0 pad #{device} transfer aborted by the game in state {} (#{})",controller.transfer_state_name(),self.aborted_transfers);
+                if self.aborted_transfers == ABORTED_TRANSFER_LOG_LIMIT {
+                    warn!("SIO0 further aborted pad transfers will not be logged");
+                }
+            }
         }
+    }
+
+    fn on_tx_transmitted(&mut self,clock:&mut Clock) {
+        // complete transfer
+        self.tx_idle = true;
+        let Some((tx_data,_)) = self.tx_data.pop_front() else {
+            warn!("SIO0 transfer completed with an empty TX FIFO");
+            return;
+        };
+        // the receiver is the device selected (/CS low) when the transfer completes
+        match self.selected_device {
+            Some(dev) => {
+                let rx_data = self.controllers[dev as usize].read_byte_after_command(tx_data);
+                debug!("SIO0 Transferred sel={:?} {:02X}, received {:02X}",dev,tx_data,rx_data);
+                // the byte is received now, /ACK (and the IRQ) arrives later
+                let acked = self.controllers[dev as usize].ack();
+                if acked {
+                    let delay = if self.controllers[dev as usize].is_memory_card_selected() { MEMCARD_ACK_DELAY_CYCLES } else { PAD_ACK_DELAY_CYCLES };
+                    clock.cancel(EventType::SIO0Ack);
+                    self.ack_asserted = false;
+                    clock.schedule(EventType::SIO0Ack,delay);
+                }
+                self.rx_data(rx_data);
+                // clear RXEN after receiving a byte
+                self.ctrl &= !0x04;
+            }
+            None => {
+                // /CS high: nobody answers (no /ACK), the data line stays high.
+                // The byte is received only if RXEN forces the reception.
+                if (self.ctrl & 0x04) != 0 {
+                    debug!("SIO0 Transferred without device {:02X}, received FF (RXEN)",tx_data);
+                    self.rx_data(0xFF);
+                    self.ctrl &= !0x04;
+                }
+                else {
+                    debug!("SIO0 Transferred without device {:02X}, nothing received",tx_data);
+                }
+            }
+        }
+
+        self.try_start_transfer(clock);
     }
     /*
     1F801040h+N*10h - SIO#_RX_DATA (R)
@@ -403,18 +500,26 @@ impl SIO0 {
     On SIO0, DSR is wired to the /ACK pin on the controller and memory card ports; bit 7 is thus set when /ACK is low (asserted) and cleared when it is high. Bits 4-6 and 8 are always zero.
     The number of bits actually used by the baud rate timer is probably affected by the reload factor set in SIO_MODE.
      */
-    pub fn read_status(&self,clock:&Clock) -> u32 {
+    /// SIO_STAT read by the CPU: clears the latched /ACK flag (bit 7) after returning it.
+    pub fn read_status(&mut self,clock:&Clock) -> u32 {
+        let status = self.peek_status(clock);
+        self.ack_asserted = false;
+        status
+    }
+
+    /// SIO_STAT without side effects (debugger)
+    pub fn peek_status(&self,clock:&Clock) -> u32 {
         let mut status = 0u32;
-        // bit 0 - TX Busy
-        if self.tx_data.len() < 2 {
+        // bit 0 - TX Ready: no written byte is waiting to start
+        if self.tx_not_started_count() == 0 {
             status |= 0x01;
         }
         // bit 1 - RX FIFO Empty
         if !self.rx_fifo.is_empty() {
             status |= 0x02;
         }
-        // bit 2 - TX Idle
-        if self.tx_idle {
+        // bit 2 - TX Idle: no transfer in progress and nothing left to send
+        if self.tx_idle && self.tx_data.is_empty() {
             status |= 0x04;
         }
         // bit 7 - DSR (/ACK) Level
@@ -439,5 +544,204 @@ impl SIO0 {
         else {
             warn!("SIO0 RX FIFO overflow, discarding data {:02X}",data);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::clock::ClockConfig;
+
+    const CTRL_TXEN: u16 = 0x0001;
+    const CTRL_DTR: u16 = 0x0002;
+    const CTRL_RXEN: u16 = 0x0004;
+    const CTRL_RESET: u16 = 0x0040;
+    const CTRL_DSR_IRQ: u16 = 0x1000;
+
+    fn setup() -> (SIO0, Clock, IrqHandler) {
+        let mut sio = SIO0::new(&Config::default());
+        sio.get_controller_mut(0).set_connected(true);
+        sio.write_mode(0x000D);
+        sio.write_baud(0x0088);
+        (sio, Clock::new(ClockConfig::NTSC), IrqHandler::new())
+    }
+
+    // advances the clock, dispatching SIO events, until no event is pending
+    fn run(sio: &mut SIO0, clock: &mut Clock, irq: &mut IrqHandler) {
+        for _ in 0..1000 {
+            if clock.next_event_time().is_none() {
+                return;
+            }
+            clock.advance_time(100);
+            for event in clock.next_events() {
+                let event_type = event.event_type;
+                sio.on_event(event_type, clock, irq);
+            }
+        }
+        panic!("SIO events never stopped");
+    }
+
+    fn rx_fifo(sio: &SIO0) -> Vec<u8> {
+        sio.rx_fifo.iter().copied().collect()
+    }
+
+    #[test]
+    fn byte_written_with_txen_off_starts_when_txen_is_set() {
+        let (mut sio, mut clock, mut irq) = setup();
+        sio.write_ctrl(CTRL_DTR, &mut clock);
+        sio.write_tx_data(0x01, &mut clock);
+
+        assert!(clock.next_event_time().is_none(), "transfer must wait for TXEN");
+        let stat = sio.peek_status(&clock);
+        assert_eq!(stat & 0x01, 0, "TX not ready: a byte is waiting");
+        assert_eq!(stat & 0x04, 0, "TX not idle: a byte is waiting");
+
+        sio.write_ctrl(CTRL_DTR | CTRL_TXEN, &mut clock);
+        run(&mut sio, &mut clock, &mut irq);
+
+        assert_eq!(rx_fifo(&sio), vec![0xFF]);
+        assert_ne!(sio.peek_status(&clock) & 0x04, 0);
+    }
+
+    #[test]
+    fn latched_txen_starts_transfer_even_if_txen_is_cleared() {
+        let (mut sio, mut clock, mut irq) = setup();
+        sio.write_ctrl(CTRL_DTR | CTRL_TXEN, &mut clock);
+        sio.write_tx_data(0x01, &mut clock); // in transfer
+        sio.write_tx_data(0x42, &mut clock); // queued with TXEN latched
+        sio.write_ctrl(CTRL_DTR, &mut clock); // TXEN cleared
+        run(&mut sio, &mut clock, &mut irq);
+
+        assert_eq!(rx_fifo(&sio), vec![0xFF, 0x41]);
+    }
+
+    #[test]
+    fn two_bytes_written_back_to_back_are_transferred_in_order() {
+        let (mut sio, mut clock, mut irq) = setup();
+        sio.write_ctrl(CTRL_DTR | CTRL_TXEN | CTRL_DSR_IRQ, &mut clock);
+        sio.write_tx_data(0x01, &mut clock);
+        sio.write_tx_data(0x42, &mut clock);
+        // previously this scheduled two events and the third one panicked on an empty TX FIFO
+        run(&mut sio, &mut clock, &mut irq);
+
+        assert_eq!(rx_fifo(&sio), vec![0xFF, 0x41]);
+        assert!(sio.tx_data.is_empty());
+        assert!(sio.tx_idle);
+    }
+
+    #[test]
+    fn third_byte_overwrites_the_pending_one() {
+        let (mut sio, mut clock, mut irq) = setup();
+        sio.write_ctrl(CTRL_DTR | CTRL_TXEN, &mut clock);
+        sio.write_tx_data(0x01, &mut clock); // in transfer
+        sio.write_tx_data(0x00, &mut clock); // pending
+        sio.write_tx_data(0x42, &mut clock); // overwrites the pending one
+        assert_eq!(sio.tx_data.len(), 2);
+        run(&mut sio, &mut clock, &mut irq);
+
+        assert_eq!(rx_fifo(&sio), vec![0xFF, 0x41]);
+    }
+
+    #[test]
+    fn reset_clears_fifos_and_cancels_pending_transfer() {
+        let (mut sio, mut clock, mut irq) = setup();
+        sio.write_ctrl(CTRL_DTR | CTRL_TXEN, &mut clock);
+        sio.write_tx_data(0x01, &mut clock);
+        run(&mut sio, &mut clock, &mut irq);
+        sio.write_tx_data(0x42, &mut clock); // transfer in progress
+        assert_eq!(rx_fifo(&sio), vec![0xFF]);
+
+        sio.write_ctrl(CTRL_RESET, &mut clock);
+        assert!(rx_fifo(&sio).is_empty());
+        assert!(sio.tx_data.is_empty());
+
+        run(&mut sio, &mut clock, &mut irq);
+        assert!(rx_fifo(&sio).is_empty(), "the cancelled transfer must not deliver a stale byte");
+        assert_ne!(sio.peek_status(&clock) & 0x04, 0);
+    }
+
+    #[test]
+    fn byte_takes_8_bit_times_at_250_kbps() {
+        let (mut sio, mut clock, _irq) = setup();
+        sio.write_ctrl(CTRL_DTR | CTRL_TXEN, &mut clock);
+        sio.write_tx_data(0x01, &mut clock);
+        // mode 000Dh = MUL1, baud 0088h = 136 cycles per bit
+        assert_eq!(clock.next_event_time(), Some(136 * 8));
+    }
+
+    // advances the clock to `target`, dispatching SIO events
+    fn run_until(sio: &mut SIO0, clock: &mut Clock, irq: &mut IrqHandler, target: u64) {
+        while clock.current_time() < target {
+            clock.advance_time(1);
+            for event in clock.next_events() {
+                let event_type = event.event_type;
+                sio.on_event(event_type, clock, irq);
+            }
+        }
+    }
+
+    #[test]
+    fn ack_arrives_after_the_received_byte_and_is_not_cleared_by_acknowledge() {
+        let (mut sio, mut clock, mut irq) = setup();
+        sio.write_ctrl(CTRL_DTR | CTRL_TXEN | CTRL_DSR_IRQ, &mut clock);
+        sio.write_tx_data(0x01, &mut clock);
+
+        let byte_end = 136 * 8;
+        run_until(&mut sio, &mut clock, &mut irq, byte_end);
+        assert_eq!(rx_fifo(&sio), vec![0xFF], "byte received at the end of the transfer");
+        assert_eq!(sio.peek_status(&clock) & 0x280, 0, "no /ACK and no IRQ yet");
+
+        run_until(&mut sio, &mut clock, &mut irq, byte_end + PAD_ACK_DELAY_CYCLES);
+        assert_eq!(sio.peek_status(&clock) & 0x280, 0x280, "/ACK low and IRQ set");
+
+        // acknowledge: IRQ flag cleared, /ACK level unchanged
+        sio.write_ctrl(CTRL_DTR | CTRL_TXEN | CTRL_DSR_IRQ | 0x10, &mut clock);
+        assert_eq!(sio.peek_status(&clock) & 0x280, 0x080);
+
+        run_until(&mut sio, &mut clock, &mut irq, byte_end + PAD_ACK_DELAY_CYCLES + 10_000);
+        assert_eq!(sio.peek_status(&clock) & 0x080, 0x080, "/ACK stays latched until SIO_STAT is read");
+
+        assert_eq!(sio.read_status(&clock) & 0x080, 0x080, "the read returns the latched /ACK");
+        assert_eq!(sio.peek_status(&clock) & 0x080, 0, "and clears it");
+    }
+
+    #[test]
+    fn writing_the_next_byte_clears_the_latched_ack() {
+        let (mut sio, mut clock, mut irq) = setup();
+        sio.write_ctrl(CTRL_DTR | CTRL_TXEN, &mut clock);
+        sio.write_tx_data(0x01, &mut clock);
+        run(&mut sio, &mut clock, &mut irq);
+        assert_eq!(sio.peek_status(&clock) & 0x080, 0x080);
+
+        sio.write_tx_data(0x42, &mut clock);
+        assert_eq!(sio.peek_status(&clock) & 0x080, 0, "a stale /ACK must not be seen for the new byte");
+    }
+
+    #[test]
+    fn ack_is_lost_when_cs_goes_high() {
+        let (mut sio, mut clock, mut irq) = setup();
+        sio.write_ctrl(CTRL_DTR | CTRL_TXEN | CTRL_DSR_IRQ, &mut clock);
+        sio.write_tx_data(0x01, &mut clock);
+        run_until(&mut sio, &mut clock, &mut irq, 136 * 8);
+        sio.write_ctrl(0, &mut clock); // deselect before /ACK
+        run(&mut sio, &mut clock, &mut irq);
+        assert_eq!(sio.peek_status(&clock) & 0x280, 0);
+    }
+
+    #[test]
+    fn transfer_without_device_receives_only_with_rxen() {
+        let (mut sio, mut clock, mut irq) = setup();
+        sio.write_ctrl(CTRL_TXEN, &mut clock); // /CS high
+        sio.write_tx_data(0x01, &mut clock);
+        run(&mut sio, &mut clock, &mut irq);
+        assert!(rx_fifo(&sio).is_empty());
+        assert_ne!(sio.peek_status(&clock) & 0x04, 0, "the transfer still completes");
+
+        sio.write_ctrl(CTRL_TXEN | CTRL_RXEN, &mut clock);
+        sio.write_tx_data(0x01, &mut clock);
+        run(&mut sio, &mut clock, &mut irq);
+        assert_eq!(rx_fifo(&sio), vec![0xFF]);
+        assert_eq!(sio.read_ctrl() & CTRL_RXEN, 0, "RXEN is cleared after a byte is received");
+        assert!(!sio.ack_asserted);
     }
 }

@@ -237,6 +237,15 @@ impl Controller {
         !matches!(self.state,ControllerStateMachine::Init)
     }
 
+    pub fn is_memory_card_selected(&self) -> bool {
+        self.memory_card_selected
+    }
+
+    /// For diagnostics: the state reached by the current transfer
+    pub fn transfer_state_name(&self) -> String {
+        format!("{:?}",self.state)
+    }
+
     /*
     Reading Data from Memory Card
       Send Reply Comment
