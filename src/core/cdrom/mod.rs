@@ -103,6 +103,8 @@ enum Command {
     Test,
     GetID,
     ReadTOC,
+    // keep new variants at the end: Command is serialized in snapshots (bincode uses the variant index)
+    SetSession,
 }
 
 impl Command {
@@ -122,6 +124,7 @@ impl Command {
             0x0E => Some(Command::SetMode),
             0x10 => Some(Command::GetLocL),
             0x11 => Some(Command::GetLocP),
+            0x12 => Some(Command::SetSession),
             0x13 => Some(Command::GetTN),
             0x14 => Some(Command::GetTD),
             0x15 => Some(Command::SeekL),
@@ -142,6 +145,7 @@ impl Command {
             Command::SetMode => 1..=1,
             Command::GetTD => 1..=1,
             Command::Test => 1..=1,
+            Command::SetSession => 1..=1,
             _ => 0..=0,
         }
     }

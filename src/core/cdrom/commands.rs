@@ -186,6 +186,7 @@ impl CDRom {
             Command::Play => self.command_play(),
             Command::MotorOn => self.command_motor_on(second_response),
             Command::Mute => self.command_mute(),
+            Command::SetSession => self.command_set_session(second_response),
         }
     }
 
@@ -356,6 +357,63 @@ impl CDRom {
             )
         }
     }
+    /*
+    SetSession - Command 12h,session --> INT3(stat) --> INT2(stat)
+    Seeks to session (ie. moves the drive head to the session, with stat bit6 set during the seek phase).
+    Errors:
+      session = 00h causes error code 10h ;INT5(03h,10h), no 2nd response
+    On a non-multisession-disk:
+      session = 01h passes okay ;INT3(stat), and once INT2(stat)
+      session = 02h or higher cause seek error ;INT3(stat), and twice INT5(06h,40h)
+    Multi-session discs are not supported (the cue parser ignores sessions), so every disc is single-session here.
+    Not emulated: the second INT5 of the seek error, and the motor stop that follows it.
+     */
+    fn command_set_session(&mut self, second_response: bool) -> CommandState {
+        // first track of the first session starts at 00:02:00
+        let session1_start = DiscTime::new(0, 2, 0);
+        if second_response {
+            debug!("CDROM SetSession(1) completed");
+            if let Some(disc) = self.disc.as_mut() {
+                disc.seek_sector(session1_start);
+            }
+            self.change_drive_state(DriveState::Idle);
+            return self.make_stat_response(INT2, Command::SetSession);
+        }
+
+        let session = self.parameter_fifo.pop_front().unwrap();
+        debug!("CDROM SetSession({session})");
+        if session == 0 {
+            return self.make_error_response(Command::SetSession, 0x10, (false, false, true)); // INT5(03h,10h)
+        }
+
+        self.activate_motor(true);
+        let (next_state, delay_cycles) = if session == 1 {
+            self.change_drive_state(DriveState::Seeking);
+            let cycles = self.disc.as_ref()
+                .map(|disc| Self::get_approx_seek_cycles_44100(&disc.get_head_position(), &session1_start))
+                .unwrap_or(FIRST_RESPONSE_IRQ_DELAY_44100);
+            (CommandState::Response2 { cmd: Command::SetSession }, cycles)
+        } else {
+            warn!("CDROM SetSession({session}) on a single-session disc: seek error");
+            // INT5(06h,40h): stat with seek error bit
+            let error = self.make_response(Command::SetSession, INT5, FIRST_RESPONSE_IRQ_DELAY_44100, &[0x40], Some((false, true, false)), CommandState::Idle);
+            (error, STD_SECOND_RESPONSE_IRQ_DELAY_44100)
+        };
+
+        self.make_response(
+            Command::SetSession,
+            INT3,
+            FIRST_RESPONSE_IRQ_DELAY_44100,
+            STAT_NO_DATA,
+            STAT_NO_ERR,
+            CommandState::Delay {
+                cmd: Command::SetSession,
+                delay_cycles: delay_cycles.max(1),
+                next_state: Box::new(next_state),
+            }
+        )
+    }
+
     // 19h,20h --> INT3(yy,mm,dd,ver)
     fn command_test(&mut self) -> CommandState {
         let sub_function = self.parameter_fifo.pop_front().unwrap();
