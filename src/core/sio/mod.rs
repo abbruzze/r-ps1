@@ -23,8 +23,6 @@ const MEMCARD_ACK_DELAY_CYCLES : u64 = 170;
  (seen in Destruction Derby 2: pad transfers aborted at random bytes, the game pauses).
  Like DuckStation, SIO_STAT.7 is latched instead: it stays set until SIO_STAT is read.
  */
-// aborted pad transfers logged before throttling
-const ABORTED_TRANSFER_LOG_LIMIT : u64 = 10;
 /*
 SIO_TX_DATA Notes
 The hardware can hold (almost) 2 bytes in the TX direction (one being currently transferred, and, once when the start bit was sent, another byte can be stored in SIO_TX_DATA). When writing to SIO_TX_DATA, both SIO_STAT.0 and SIO_STAT.2 become zero.
@@ -53,8 +51,6 @@ pub struct SIO0 {
     ack_asserted: bool,
     timer_target_timestamp: u64,
     response_cycles: Option<u64>,
-    // diagnostics only, not part of the snapshot
-    aborted_transfers: u64,
 }
 
 #[derive(Serialize,Deserialize)]
@@ -161,7 +157,6 @@ impl SIO0 {
             ack_asserted: false,
             timer_target_timestamp: 0,
             response_cycles: response_cycles.map(|rc| (rc * CPU_CLOCK / 250_000) as u64),
-            aborted_transfers: 0,
         }
     }
 
@@ -386,18 +381,12 @@ impl SIO0 {
         self.ack_asserted = false;
     }
 
-    /// Logs (at warn level, throttled) a pad transfer interrupted by the game before the last byte:
-    /// usually the game did not get the /ACK it was waiting for.
-    fn check_aborted_transfer(&mut self,device:u8) {
+    /// Logs (at debug level) a pad transfer interrupted by the game before the last byte.
+    /// It can be intentional (e.g. probing a port) or mean that the game did not get the /ACK it was waiting for.
+    fn check_aborted_transfer(&self,device:u8) {
         let controller = &self.controllers[device as usize];
         if controller.ack() && !controller.is_memory_card_selected() {
-            self.aborted_transfers += 1;
-            if self.aborted_transfers <= ABORTED_TRANSFER_LOG_LIMIT {
-                warn!("SIO0 pad #{device} transfer aborted by the game in state {} (#{})",controller.transfer_state_name(),self.aborted_transfers);
-                if self.aborted_transfers == ABORTED_TRANSFER_LOG_LIMIT {
-                    warn!("SIO0 further aborted pad transfers will not be logged");
-                }
-            }
+            debug!("SIO0 pad #{device} transfer aborted by the game in state {}",controller.transfer_state_name());
         }
     }
 
