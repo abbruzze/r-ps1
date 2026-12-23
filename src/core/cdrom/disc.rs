@@ -8,10 +8,33 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use zip::ZipArchive;
 
 pub(super) const SECTOR_SIZE : u16 = 2352;
+
+/// Compressed archive formats that can contain a disc image (cue sheet + bin files)
+#[derive(Debug,Copy,Clone,PartialEq,Eq)]
+pub enum ArchiveType {
+    Zip,
+    SevenZ,
+}
+
+impl ArchiveType {
+    /// Detects the archive type from the file extension (case insensitive)
+    pub fn from_path(path:&str) -> Option<Self> {
+        let upper = path.to_uppercase();
+        if upper.ends_with(".ZIP") {
+            Some(ArchiveType::Zip)
+        }
+        else if upper.ends_with(".7Z") {
+            Some(ArchiveType::SevenZ)
+        }
+        else {
+            None
+        }
+    }
+}
 
 const FILE_BUFFER_SIZE : usize = 1024 * 1024;
 
@@ -352,49 +375,72 @@ impl Drop for Disc {
 }
 
 impl Disc {
-    fn get_cue_path_from_zip(disc_path:&String) -> Option<(TempDir,String)> {
-        let file = File::open(disc_path).unwrap();
-        if let Ok(mut zip_file) = ZipArchive::new(file) && let Ok(temp_dir) = tempfile::tempdir() {
-            info!("Unzipping archive {} to a temporary directory...",disc_path);
-            let mut cue_path : Option<String> = None;
-            for i in 0..zip_file.len() {
-                let mut entry = zip_file.by_index(i).unwrap();
-                let path = temp_dir.path().join(entry.name());
-                if entry.name().to_uppercase().ends_with(".CUE") {
-                    cue_path = Some(path.to_str().unwrap().to_string());
-                }
-                else {
-                    if entry.is_dir() {
-                        std::fs::create_dir_all(&path).unwrap();
-                        continue;
-                    }
-                }
-                let mut out = File::create(&path).unwrap();
-                info!("Unzipping {} ...",path.display());
-                std::io::copy(&mut entry, &mut out).unwrap();
-            }
-            if let Some(cue_path) = cue_path.take() {
-                Some((temp_dir,cue_path))
-            }
-            else {
-                None
-            }
+    /// Extracts a zip or 7z archive into a temporary directory and returns it with the path of the first cue sheet found.
+    /// The temporary directory is deleted when the returned [`TempDir`] is dropped.
+    fn get_cue_path_from_archive(disc_path:&str,archive_type:ArchiveType) -> Result<(TempDir,String),String> {
+        let temp_dir = tempfile::tempdir().map_err(|e| format!("cannot create temporary directory: {e}"))?;
+        info!("Extracting {:?} archive {} to temporary directory {} ...",archive_type,disc_path,temp_dir.path().display());
+        match archive_type {
+            ArchiveType::Zip => Self::extract_zip(disc_path,temp_dir.path())?,
+            ArchiveType::SevenZ => sevenz_rust2::decompress_file(disc_path,temp_dir.path()).map_err(|e| format!("cannot extract 7z archive: {e:?}"))?,
         }
-        else {
-            error!("Cannot create temporary directory or open zip file {}",disc_path);
-            None
+        match Self::find_cue_file(temp_dir.path()) {
+            Some(cue_path) => Ok((temp_dir,cue_path.to_string_lossy().to_string())),
+            None => Err("no cue sheet found inside the archive".to_string()),
         }
     }
 
-    pub fn new(cue_file_name:&String) -> Result<Self,String> {
-        let (temp_dir,file_name) = if cue_file_name.to_uppercase().ends_with(".ZIP") {
-            match Self::get_cue_path_from_zip(cue_file_name) {
-                Some((tmp_dir,file_name)) => (Some(tmp_dir) ,file_name),
-                None => return Err(format!("Failed to extract cue sheet from zip file '{}'",cue_file_name))
+    fn extract_zip(disc_path:&str,dest:&Path) -> Result<(),String> {
+        let file = File::open(disc_path).map_err(|e| format!("cannot open file: {e}"))?;
+        let mut archive = ZipArchive::new(file).map_err(|e| format!("invalid zip file: {e}"))?;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| format!("cannot read zip entry #{i}: {e}"))?;
+            // enclosed_name rejects absolute paths and '..' components, so no file can be written outside dest
+            let Some(relative_path) = entry.enclosed_name() else {
+                warn!("Skipping unsafe zip entry '{}'",entry.name());
+                continue;
+            };
+            let path = dest.join(relative_path);
+            if entry.is_dir() {
+                std::fs::create_dir_all(&path).map_err(|e| format!("cannot create directory {}: {e}",path.display()))?;
+                continue;
+            }
+            // archives may contain files in sub directories without the directory entry
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("cannot create directory {}: {e}",parent.display()))?;
+            }
+            let mut out = File::create(&path).map_err(|e| format!("cannot create file {}: {e}",path.display()))?;
+            info!("Unzipping {} ...",path.display());
+            std::io::copy(&mut entry, &mut out).map_err(|e| format!("cannot extract {}: {e}",path.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Searches a cue sheet in `dir`, then in its sub directories.
+    fn find_cue_file(dir:&Path) -> Option<PathBuf> {
+        let mut sub_dirs = Vec::new();
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                sub_dirs.push(path);
+            }
+            else if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cue")) {
+                return Some(path);
             }
         }
-        else {
-            (None,cue_file_name.clone())
+        sub_dirs.iter().find_map(|sub_dir| Self::find_cue_file(sub_dir))
+    }
+
+    pub fn new(cue_file_name:&String) -> Result<Self,String> {
+        let (temp_dir,file_name) = match ArchiveType::from_path(cue_file_name) {
+            Some(archive_type) => match Self::get_cue_path_from_archive(cue_file_name,archive_type) {
+                Ok((tmp_dir,file_name)) => (Some(tmp_dir),file_name),
+                Err(e) => {
+                    error!("Cannot extract disc from archive '{}': {}",cue_file_name,e);
+                    return Err(format!("Failed to extract cue sheet from archive '{}': {}",cue_file_name,e))
+                }
+            }
+            None => (None,cue_file_name.clone()),
         };
         let cue = match cue::parse_cue(file_name.clone()) {
             Ok(cue) => cue,
@@ -629,5 +675,72 @@ impl Disc {
             return self.tracks.last();
         }
         self.tracks.iter().find(|t| t.track_number() == number)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn archive_type_is_detected_from_extension() {
+        assert_eq!(ArchiveType::from_path("C:\\games\\game.zip"), Some(ArchiveType::Zip));
+        assert_eq!(ArchiveType::from_path("game.ZIP"), Some(ArchiveType::Zip));
+        assert_eq!(ArchiveType::from_path("game.7z"), Some(ArchiveType::SevenZ));
+        assert_eq!(ArchiveType::from_path("game.7Z"), Some(ArchiveType::SevenZ));
+        assert_eq!(ArchiveType::from_path("game.cue"), None);
+        assert_eq!(ArchiveType::from_path("game.exe"), None);
+    }
+
+    #[test]
+    fn zip_with_files_in_sub_directory_without_dir_entry_is_extracted() {
+        let work_dir = tempfile::tempdir().unwrap();
+        let zip_path = work_dir.path().join("game.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("Game/game.cue", options).unwrap();
+            writer.write_all(b"FILE \"game.bin\" BINARY\n").unwrap();
+            writer.start_file("Game/game.bin", options).unwrap();
+            writer.write_all(&[0u8; 16]).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let (temp_dir, cue_path) = Disc::get_cue_path_from_archive(zip_path.to_str().unwrap(), ArchiveType::Zip).unwrap();
+        assert!(cue_path.to_uppercase().ends_with("GAME.CUE"));
+        assert!(temp_dir.path().join("Game").join("game.bin").exists());
+    }
+
+    #[test]
+    fn archive_without_cue_sheet_is_an_error() {
+        let work_dir = tempfile::tempdir().unwrap();
+        let zip_path = work_dir.path().join("nocue.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            writer.start_file("readme.txt", zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(b"hello").unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(Disc::get_cue_path_from_archive(zip_path.to_str().unwrap(), ArchiveType::Zip).is_err());
+    }
+
+    /// Needs a real 7z archive containing a cue sheet: set RPS1_7Z_TEST to its path and run with --ignored
+    #[test]
+    #[ignore]
+    fn real_7z_archive_is_extracted() {
+        let path = std::env::var("RPS1_7Z_TEST").expect("RPS1_7Z_TEST not set");
+        let (_temp_dir, cue_path) = Disc::get_cue_path_from_archive(&path, ArchiveType::SevenZ).unwrap();
+        assert!(Path::new(&cue_path).exists());
+        assert!(Path::new(&cue_path).with_file_name("game.bin").exists());
+    }
+
+    #[test]
+    fn invalid_archive_is_an_error_not_a_panic() {
+        let work_dir = tempfile::tempdir().unwrap();
+        let bad_path = work_dir.path().join("bad.7z");
+        std::fs::write(&bad_path, b"not an archive").unwrap();
+        assert!(Disc::get_cue_path_from_archive(bad_path.to_str().unwrap(), ArchiveType::SevenZ).is_err());
+        assert!(Disc::get_cue_path_from_archive(bad_path.to_str().unwrap(), ArchiveType::Zip).is_err());
     }
 }

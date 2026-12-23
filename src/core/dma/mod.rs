@@ -30,6 +30,7 @@ struct DMAChannelState {
     linked_list_header: Option<(u32, u32)>,
     header_in_a_row_count: usize,
     cycles_per_word: usize,
+    // `started` is not saved, to keep the snapshot format compatible: it's derived from chcr on restore
 }
 
 pub trait DmaDevice {
@@ -258,6 +259,9 @@ struct DMAChannel {
     linked_list_header: Option<(u32,u32)>,
     header_in_a_row_count: usize,
     cycles_per_word: usize,
+    // true once the transfer has really begun (bit 28 consumed): it lets a Manual transfer be resumed after
+    // it has left the bus (chopping, device not ready, preemption) even if the trigger bit is no longer set
+    started: bool,
 }
 
 impl Resettable for DMAChannel {
@@ -275,6 +279,7 @@ impl Resettable for DMAChannel {
         self.chopping_window_cycles = 0;
         self.linked_list_header = None;
         self.header_in_a_row_count = 0;
+        self.started = false;
         self.sync_mode = SyncMode::Slice;
         self.transfer_direction = TransferDirection::DeviceToRAM;
         info!("DMAChannel#{} reset done",self.id);
@@ -303,6 +308,7 @@ impl DMAChannel {
             linked_list_header: None,
             header_in_a_row_count: 0,
             cycles_per_word: port.cycles_per_word(),
+            started: false,
         }
     }
 
@@ -322,6 +328,7 @@ impl DMAChannel {
         // chcr: Bit 24 is automatically cleared upon COMPLETION of the transfer, this bit must be always set for all SyncModes when starting a transfer.
         self.chcr &= !(1 << 24);
         self.linked_list_header = None;
+        self.started = false;
     }
 
     fn do_dma(&mut self,ctx: &mut DmaCtx,irq_handler:&mut IrqHandler) -> DMAResult {
@@ -329,6 +336,8 @@ impl DMAChannel {
         if self.chcr & (1 << 28) != 0 {
             self.chcr &= !(1 << 28);
         }
+        // from now on the transfer can be resumed without the trigger bit (see is_ready)
+        self.started = true;
         match self.sync_mode {
             SyncMode::Manual => {
                 // verify if someone stopped the transfer
@@ -564,16 +573,29 @@ impl DMAChannel {
      */
     #[inline(always)]
     fn is_ready(&self,ctx: &DmaCtx) -> bool {
-        let active = self.is_active();
+        self.is_ready_with(ctx.is_dma_ready(self.port),ctx.dma_request(self.port))
+    }
+
+    /// Device independent part of [`Self::is_ready`]: `device_ready` and `dreq` are the device's answers.
+    #[inline(always)]
+    fn is_ready_with(&self,device_ready: bool,dreq: bool) -> bool {
+        if !self.enabled || !self.is_active() {
+            return false;
+        }
         let trigger = (self.chcr & (1 << 28)) != 0;
 
-        let ready = match self.sync_mode {
-            SyncMode::Manual => trigger && active,
-            SyncMode::Slice => active,
-            SyncMode::LinkedList | SyncMode::Reserved => active
-        };
-
-        self.enabled & ready && ctx.is_dma_ready(self.port)
+        match self.sync_mode {
+            // a Manual transfer needs the trigger only to begin: once started it can be resumed after leaving the bus
+            SyncMode::Manual => (trigger || self.started) && device_ready,
+            // between two blocks the channel waits for the device's DREQ
+            SyncMode::Slice => {
+                if self.waiting_next_block && !dreq {
+                    return false;
+                }
+                device_ready
+            }
+            SyncMode::LinkedList | SyncMode::Reserved => device_ready,
+        }
     }
 
     fn read_madr(&self) -> u32 {
@@ -627,6 +649,8 @@ impl DMAChannel {
         self.update_chopping_windows();
         self.waiting_next_block = false;
         self.linked_list_header = None;
+        // counters have been reloaded: a Manual transfer must wait for the trigger again
+        self.started = false;
         debug!("Channel[{}] write control register: {:08X} direction={:?} syncMode={:?} active={} trigger={} remaining_words={:04X} remaining_blocks={:04X} madr={:08X} chopping={chopping}",self.id,value,self.transfer_direction,self.sync_mode,(value & (1 << 24)) != 0,(value & (1 << 28)) != 0,self.remaining_words,self.remaining_blocks,self.madr);
     }
 
@@ -675,6 +699,7 @@ pub struct DMAControllerState {
     dma_in_progress_on_channel: Option<usize>,
     dma_enabled: bool,
     dma_pending_cycles: usize,
+    // `rearbitrate` is not saved, to keep the snapshot format compatible: it's set to true on restore
 }
 
 impl SnapshotAware for DMAController {
@@ -712,6 +737,8 @@ impl SnapshotAware for DMAController {
         self.dma_in_progress_on_channel = state.dma_in_progress_on_channel;
         self.dma_enabled = state.dma_enabled;
         self.dma_pending_cycles = state.dma_pending_cycles;
+        // safe value: the next step re-runs the priority arbitration
+        self.rearbitrate = true;
     }
 }
 
@@ -758,6 +785,9 @@ impl SnapshotAware for DMAChannel {
         self.linked_list_header = state.linked_list_header;
         self.header_in_a_row_count = state.header_in_a_row_count;
         self.cycles_per_word = state.cycles_per_word;
+        // bit 28 is cleared when the transfer begins and bit 24 when it completes:
+        // an active channel without trigger has already started
+        self.started = self.is_active() && (self.chcr & (1 << 28)) == 0;
     }
 }
 /*
@@ -793,6 +823,9 @@ pub struct DMAController {
     dma_in_progress_on_channel: Option<usize>,
     dma_enabled: bool,
     dma_pending_cycles: usize,
+    // set when the channel owning the bus leaves it (LeaveBus or end of a block):
+    // the next step must re-run the priority arbitration instead of resuming the same channel
+    rearbitrate: bool,
 }
 
 impl Resettable for DMAController {
@@ -807,6 +840,7 @@ impl Resettable for DMAController {
         self.dma_in_progress_on_channel = None;
         self.dma_enabled = false;
         self.dma_pending_cycles = 0;
+        self.rearbitrate = false;
         self.priorities = std::array::from_fn(|i| (7 - i, 7 - i,false));
         self.channels.iter_mut().for_each(|c| c.reset_component(hard_reset));
         info!("DMAController reset done");
@@ -828,6 +862,7 @@ impl DMAController {
             dma_in_progress_on_channel: None,
             dma_enabled: false,
             dma_pending_cycles: 0,
+            rearbitrate: false,
         }
     }
 
@@ -1022,34 +1057,47 @@ impl DMAController {
         self.dpcr_changed || self.chcr_changed
     }
 
+    /// Returns the highest priority channel ready to transfer, if any. `is_ready` tells if a channel is ready.
+    fn arbitrate(&self,is_ready: impl Fn(&DMAChannel) -> bool) -> Option<usize> {
+        for &(channel, _,enabled) in &self.priorities {
+            if channel == 7 || !enabled {
+                // CPU priority is not emulated
+                continue; // TODO
+            }
+            if is_ready(&self.channels[channel]) {
+                return Some(channel);
+            }
+        }
+        None
+    }
+
     #[inline(always)]
     fn do_dma(&mut self,ctx:&mut DmaCtx,irq_handler:&mut IrqHandler) -> (bool,usize) {
         let mut dma_cycles = 1;
         let channel_in_progress = match self.dma_in_progress_on_channel {
-            Some(channel_in_progress) if !self.is_changed() => channel_in_progress,
-            _ => {
+            // the owner is still transferring: no need to arbitrate again
+            Some(channel_in_progress) if !self.is_changed() && !self.rearbitrate => channel_in_progress,
+            previous_owner => {
                 self.dpcr_changed = false;
                 self.chcr_changed = false;
-                // check if some channel is ready to start DMA according to priorities
-                let mut channel_found: Option<usize> = None;
-                for &(channel, _,enabled) in &self.priorities {
-                    if channel == 7 || !enabled {
-                        // CPU has priority, no DMA
-                        //return false;
-                        continue; // TODO
+                self.rearbitrate = false;
+                // check if some channel is ready to start/resume DMA according to priorities
+                let devices: &DmaCtx = ctx;
+                match self.arbitrate(|channel| channel.is_ready(devices)) {
+                    Some(channel) => {
+                        // the word cost is paid only when the bus changes owner (same timing as before)
+                        if previous_owner != Some(channel) {
+                            dma_cycles = self.channels[channel].get_cycles_per_word();
+                            debug!("DMA found channel to activate: #{channel} mode={:?} words={} blocks={}",self.channels[channel].sync_mode,self.channels[channel].remaining_words,self.channels[channel].remaining_blocks);
+                        }
+                        self.dma_in_progress_on_channel = Some(channel);
+                        channel
                     }
-                    if self.channels[channel].is_ready(ctx) {
-                        dma_cycles = self.channels[channel].get_cycles_per_word();
-                        channel_found = Some(channel);
-                        debug!("DMA found channel to activate: #{channel} mode={:?} words={} blocks={}",self.channels[channel].sync_mode,self.channels[channel].remaining_words,self.channels[channel].remaining_blocks);
-                        break;
+                    None => {
+                        // nobody is ready: release the bus, a waiting channel must not keep it
+                        self.dma_in_progress_on_channel = None;
+                        return (false,0); // no DMA in progress
                     }
-                }
-                if let Some(channel) = channel_found {
-                    self.dma_in_progress_on_channel = Some(channel);
-                    channel
-                } else {
-                    return (false,0); // no DMA in progress
                 }
             }
         };
@@ -1062,7 +1110,11 @@ impl DMAController {
         }
         let dma_in_progress = match dma_result {
             DMAResult::InProgress => true,
-            DMAResult::LeaveBus => false,
+            DMAResult::LeaveBus => {
+                // the channel gives up the bus: next step another (or the same) channel can be chosen
+                self.rearbitrate = true;
+                false
+            }
             DMAResult::Finished => {
                 if matches!(self.irq_control_channel(channel_in_progress),IrqDMAType::EntireTransferComplete) && self.is_irq_channel_enabled(channel_in_progress) {
                     self.set_irq_for_channel(channel_in_progress);
@@ -1083,6 +1135,10 @@ impl DMAController {
 
                 if last_block {
                     self.dma_in_progress_on_channel = None;
+                }
+                else {
+                    // between two blocks the channel waits for DREQ: let the arbitration choose again
+                    self.rearbitrate = true;
                 }
                 false
             }
@@ -1127,5 +1183,119 @@ mod tests {
 
     fn channel_port(id: usize) -> DmaPort {
         DMAChannel::new(id).port
+    }
+
+    const ACTIVE: u32 = 1 << 24;
+    const TRIGGER: u32 = 1 << 28;
+    const SLICE: u32 = 1 << 9;
+    const CHOPPING: u32 = 0x100;
+
+    /// Same state change done by DMAChannel::do_dma when the transfer begins
+    fn begin(channel: &mut DMAChannel) {
+        channel.chcr &= !TRIGGER;
+        channel.started = true;
+    }
+
+    #[test]
+    fn manual_transfer_is_resumable_after_trigger_is_consumed() {
+        let mut controller = DMAController::new();
+        controller.write_dpcr(0x0000_B000); // CDROM enabled, priority 3
+        controller.write_bcr(3, 0x0001_0200);
+        controller.write_chcr(3, ACTIVE | TRIGGER | CHOPPING);
+        assert!(controller.channels[3].is_ready_with(true, true));
+
+        begin(&mut controller.channels[3]);
+        // another channel's CHCR write must not affect the CDROM transfer
+        controller.write_chcr(2, ACTIVE | SLICE | 1);
+        assert!(controller.channels[3].is_ready_with(true, true), "started Manual transfer must be resumable without trigger");
+        assert!(!controller.channels[3].is_ready_with(false, true), "device not ready");
+    }
+
+    #[test]
+    fn manual_transfer_needs_trigger_to_begin() {
+        let mut controller = DMAController::new();
+        controller.write_dpcr(0x0000_B000);
+        controller.write_chcr(3, ACTIVE);
+        assert!(!controller.channels[3].is_ready_with(true, true));
+    }
+
+    #[test]
+    fn completed_or_rewritten_transfer_is_not_ready() {
+        let mut controller = DMAController::new();
+        controller.write_dpcr(0x0000_B000);
+        controller.write_chcr(3, ACTIVE | TRIGGER);
+        begin(&mut controller.channels[3]);
+        controller.channels[3].transfer_completed();
+        assert!(!controller.channels[3].started);
+        assert!(!controller.channels[3].is_ready_with(true, true));
+
+        controller.write_chcr(3, ACTIVE | TRIGGER);
+        begin(&mut controller.channels[3]);
+        controller.write_chcr(3, ACTIVE); // rewrite without trigger
+        assert!(!controller.channels[3].started);
+        assert!(!controller.channels[3].is_ready_with(true, true));
+    }
+
+    #[test]
+    fn slice_waits_for_dreq_between_blocks() {
+        let mut controller = DMAController::new();
+        controller.write_dpcr(0x0000_0900); // GPU enabled, priority 1
+        controller.write_bcr(2, 0x0004_0010);
+        controller.write_chcr(2, ACTIVE | SLICE | 1);
+        assert!(controller.channels[2].is_ready_with(true, false), "first block does not wait for DREQ");
+
+        controller.channels[2].waiting_next_block = true;
+        assert!(!controller.channels[2].is_ready_with(true, false));
+        assert!(controller.channels[2].is_ready_with(true, true));
+    }
+
+    #[test]
+    fn arbitration_follows_priority_readiness_and_enable() {
+        let mut controller = DMAController::new();
+        controller.write_dpcr(0x0000_B900); // GPU priority 1, CDROM priority 3, both enabled
+        controller.write_chcr(2, ACTIVE | SLICE | 1);
+        controller.write_chcr(3, ACTIVE | TRIGGER);
+
+        assert_eq!(controller.arbitrate(|c| c.is_ready_with(true, true)), Some(2));
+        // GPU not ready: CDROM can use the bus
+        assert_eq!(controller.arbitrate(|c| c.is_ready_with(c.id != 2, true)), Some(3));
+        // nobody ready
+        assert_eq!(controller.arbitrate(|c| c.is_ready_with(false, true)), None);
+
+        // GPU disabled through DPCR in the middle of a transfer
+        controller.write_dpcr(0x0000_B000);
+        assert_eq!(controller.arbitrate(|c| c.is_ready_with(true, true)), Some(3));
+    }
+
+    #[test]
+    fn started_flag_is_derived_on_restore() {
+        // transfer begun: active, trigger consumed
+        let mut channel = DMAChannel::new(3);
+        channel.chcr = ACTIVE;
+        let mut restored = DMAChannel::new(3);
+        restored.restore(channel.snapshot());
+        assert!(restored.started);
+
+        // transfer not begun yet: trigger still set
+        channel.chcr = ACTIVE | TRIGGER;
+        restored.restore(channel.snapshot());
+        assert!(!restored.started);
+
+        // transfer completed
+        channel.chcr = 0;
+        restored.restore(channel.snapshot());
+        assert!(!restored.started);
+    }
+
+    #[test]
+    fn snapshot_format_is_unchanged() {
+        // same serialized size as the format before the `started`/`rearbitrate` fields were introduced:
+        // old snapshots must still be readable
+        let controller = DMAController::new();
+        let channel_size = bincode::serialized_size(&controller.channels[0].snapshot()).unwrap();
+        assert_eq!(channel_size, 76);
+        let mut restored = DMAController::new();
+        restored.restore(controller.snapshot());
+        assert!(restored.rearbitrate);
     }
 }

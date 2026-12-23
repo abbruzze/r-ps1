@@ -213,11 +213,11 @@ The host key names are mapped to winit keycodes: please refer to the [config](ht
 In the key mapping it's possible to specify a modifier using `<ps1 button>: <mod key>+<host key>`, for example `l1: Alt+KeyA`.
 
 ## Supported disc format
-You can attach a [cue](https://en.wikipedia.org/wiki/Cue_sheet_(computing)) file or a zip file containing a cue file and all its bin references.
+You can attach a [cue](https://en.wikipedia.org/wiki/Cue_sheet_(computing)) file or a zip/7z file containing a cue file and all its bin references.
 Alternatively, an [EXE](https://www.retroreversing.com/ps1-exe) file can be used to start the emulator.
 
 ## How to change disc
-You can insert a new disc (removing the old one if present) just using the drag&drop function, dragging in a valid file format (cue or zip only).
+You can insert a new disc (removing the old one if present) just using the drag&drop function, dragging in a valid file format (cue, zip or 7z only).
 
 ## Cheat codes
 You can configure under cheats_config node a list of [GameShark](https://gamegenie.com/cheats/gameshark/ps1/index.html) cheat codes.

@@ -327,8 +327,9 @@ impl Emulator {
         }
         else {
             info!("Loading disc '{}' ...",disc_path);
-            if disc_path.to_uppercase().ends_with(".ZIP") {
-                self.gpu.borrow_mut().get_renderer_mut().set_last_cd_access(CDOperation::DiscUnzippingStart(disc_path.clone()));
+            if crate::core::cdrom::disc::ArchiveType::from_path(disc_path).is_some() {
+                let path = PathBuf::from(disc_path).file_name().unwrap_or_default().to_string_lossy().to_string();
+                self.gpu.borrow_mut().get_renderer_mut().set_last_cd_access(CDOperation::DiscUnzippingStart(path));
             }
             match crate::core::cdrom::disc::Disc::new(&disc_path) {
                 Ok(disc) => {
