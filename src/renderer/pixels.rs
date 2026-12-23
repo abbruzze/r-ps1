@@ -321,7 +321,8 @@ struct PixelsRenderer {
     iconified: bool,
     full_screen: bool,
     key_modifiers : ModifiersState,
-    last_pressed_modified_keycode: Option<HostKey>,
+    // host key combination sent when each physical key was pressed: its release must release the same combination
+    pressed_keys: HashMap<KeyCode,HostKey>,
     text_renderer: TextRenderer,
     mouse_acc: Arc<MouseAccumulator>,
     mouse_enabled: bool,
@@ -359,7 +360,7 @@ impl PixelsRenderer {
             iconified: false,
             full_screen: false,
             key_modifiers: ModifiersState::default(),
-            last_pressed_modified_keycode: None,
+            pressed_keys: HashMap::new(),
             text_renderer: TextRenderer::new(),
             mouse_acc: mouse_acc.clone(),
             mouse_enabled: false,
@@ -589,6 +590,16 @@ impl PixelsRenderer {
             self.pixels_dimension = (splash_image.width(),splash_image.height());
             let frame_buffer = pixels.frame_mut();
             frame_buffer.copy_from_slice(&splash_image.to_rgba8().into_raw());
+        }
+    }
+
+    /// Sends the press/release of the controller button mapped to `hostkey`, if any
+    fn send_controller_key(&self, hostkey: &HostKey, pressed: bool) {
+        if let Some(map_key) = self.config.controllers.controller_1.controller_keymap.as_ref() && let Some(button) = map_key.map_key(hostkey) {
+            let _ = self.gui_event_tx.send(GUIEvent::Controller(0, button, pressed));
+        }
+        else if let Some(map_key) = self.config.controllers.controller_2.controller_keymap.as_ref() && let Some(button) = map_key.map_key(hostkey) {
+            let _ = self.gui_event_tx.send(GUIEvent::Controller(1, button, pressed));
         }
     }
 
@@ -869,26 +880,31 @@ impl ApplicationHandler<PS1Event> for PixelsRenderer {
                         Some(HostKeyModifier::Control)
                     } else { None };
 
-                    let mut hostkey = HostKey::new(keycode, modifier);
+                    let hostkey = if last_key_pressed {
+                        if event.repeat || self.pressed_keys.contains_key(&keycode) {
+                            // autorepeat or key already pressed: nothing new to send
+                            return;
+                        }
+                        let hostkey = HostKey::new(keycode, modifier);
+                        self.pressed_keys.insert(keycode, hostkey);
+                        hostkey
+                    }
+                    else {
+                        // release exactly the combination sent on press, whatever the current modifiers are
+                        match self.pressed_keys.remove(&keycode) {
+                            Some(hostkey) => hostkey,
+                            None => return,
+                        }
+                    };
 
-                    if last_key_pressed && modifier.is_some() {
-                        self.last_pressed_modified_keycode = Some(hostkey);
-                    }
-                    else if last_key_pressed && let Some(mod_key) = self.last_pressed_modified_keycode && mod_key.key_code == keycode {
-                        // we have released the modifier key but not the primary button, ignore it
-                        return;
-                    }
-                    else if !last_key_pressed && let Some(mod_key) = self.last_pressed_modified_keycode && mod_key.key_code == keycode {
-                        self.last_pressed_modified_keycode = None;
-                        hostkey = mod_key;
-                    }
-
-                    if let Some(map_key) = self.config.controllers.controller_1.controller_keymap.as_ref() && let Some(button) = map_key.map_key(&hostkey) {
-                        let _ = self.gui_event_tx.send(GUIEvent::Controller(0, button, last_key_pressed));
-                    }
-                    else if let Some(map_key) = self.config.controllers.controller_2.controller_keymap.as_ref() && let Some(button) = map_key.map_key(&hostkey) {
-                        let _ = self.gui_event_tx.send(GUIEvent::Controller(1, button, last_key_pressed));
-                    }
+                    self.send_controller_key(&hostkey, last_key_pressed);
+                }
+            }
+            WindowEvent::Focused(false) => {
+                // key releases are not delivered while the window is not focused (e.g. Alt+Tab): release all pressed keys
+                let pressed : Vec<HostKey> = self.pressed_keys.drain().map(|(_,hostkey)| hostkey).collect();
+                for hostkey in pressed {
+                    self.send_controller_key(&hostkey, false);
                 }
             }
                 _ => {}
