@@ -1203,6 +1203,21 @@ impl Memory for Bus {
                 WriteMemoryAccess::InvalidateICacheOpcode
             }
         };
+        self.write_ignoring_cache_isolation::<SIZE>(address, value)
+    }
+
+    fn peek<const SIZE: usize>(&self, address: u32) -> Option<u32> {
+        self.peek_impl::<SIZE>(address)
+    }
+}
+
+impl Bus {
+    /// Writes to memory without checking COP0 SR.IsC.
+    /// Used by the CPU write queue: whether a write goes to the i-cache is decided when the store is executed,
+    /// not when the queued write reaches the bus.
+    #[inline(always)]
+    pub fn write_ignoring_cache_isolation<const SIZE: usize>(&mut self, address: u32, value: u32) -> WriteMemoryAccess {
+        const { assert!(SIZE == 8 || SIZE == 16 || SIZE == 32) }
         // ===== FAST PATH: RAM =====
         let physical = address & 0x1FFF_FFFF;
         if physical < 0x0080_0000 && self.is_ram_fast_path_allowed(address) {
@@ -1230,7 +1245,7 @@ impl Memory for Bus {
         self.write_slow::<SIZE>(address, value)
     }
 
-    fn peek<const SIZE: usize>(&self, address: u32) -> Option<u32> {
+    fn peek_impl<const SIZE: usize>(&self, address: u32) -> Option<u32> {
         const { assert!(SIZE == 8 || SIZE == 16 || SIZE == 32) }
         // get address's info
         let MemoryMap(_segment,section,_base_address,offset) = get_memory_map(address);

@@ -471,10 +471,20 @@ impl Default for AudioConfig {
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryConfig {
     pub cpu_write_queue_enabled: bool,
 }
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            cpu_write_queue_enabled: true,
+        }
+    }
+}
+
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogConfig {
     pub log_file: Option<PathBuf>,

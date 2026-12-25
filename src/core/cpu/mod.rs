@@ -6,7 +6,7 @@ use crate::core::memory::{Memory, MemoryMap, MemorySection, ReadMemoryAccess, Wr
 use crate::core::snapshot::SnapshotAware;
 use crate::core::{Resettable, memory};
 use std::mem;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 pub mod instruction;
 pub mod disassembler;
@@ -268,32 +268,24 @@ impl WriteQueue {
         Some(item)
     }
 
-    fn exists_address(&self, address_to_find: u32) -> bool {
-        if self.len == 0 {
-            return false;
-        }
+    /// Physical location of an address: segment bits removed and the 2MB RAM mirrors (first 8MB) folded,
+    /// so KUSEG/KSEG0/KSEG1 aliases and mirrors of the same RAM cell compare equal.
+    #[inline(always)]
+    fn physical(address: u32) -> u32 {
+        let physical = address & 0x1FFF_FFFF;
+        if physical < 0x0080_0000 { physical & 0x001F_FFFF } else { physical }
+    }
 
-        let check_entry = |idx: usize| -> bool {
-            let (address, _, byte_size) = self.queue[idx];
-            address_to_find >= address && address_to_find < address + byte_size as u32
-        };
-
-        match self.len {
-            1 => check_entry(self.head),
-            2 => {
-                check_entry(self.head) ||
-                    check_entry((self.head + 1) & 3)
-            },
-            3 => {
-                check_entry(self.head) ||
-                    check_entry((self.head + 1) & 3) ||
-                    check_entry((self.head + 2) & 3)
-            },
-            4 => {
-                check_entry(0) || check_entry(1) || check_entry(2) || check_entry(3)
-            },
-            _ => unreachable!(),
-        }
+    /// True if a pending write overlaps the `size` bytes starting at `address`.
+    fn overlaps(&self, address: u32, size: u32) -> bool {
+        let start = Self::physical(address);
+        let end = start + size;
+        (0..self.len).any(|i| {
+            let (entry_address, _, byte_size) = self.queue[(self.head + i) & 3];
+            let entry_start = Self::physical(entry_address);
+            let entry_end = entry_start + byte_size as u32;
+            entry_start < end && start < entry_end
+        })
     }
 
     fn reset(&mut self) {
@@ -712,41 +704,65 @@ impl Cpu {
             self.apply_delayed_load();
             return self.op_cycles;
         }
-        // 3) writing to full write-queue
-        if opcode.is_write_memory() {
+        // GTE loads/stores (LWC2/SWC2) access RAM too: they must follow the write queue rules.
+        // They are kept out of the DMA stall checks to preserve the previous DMA timing.
+        let is_gte_memory = matches!(opcode,Opcode::LWC2 | Opcode::SWC2);
+        // 3) writing to memory
+        if opcode.is_write_memory() || matches!(opcode,Opcode::SWC2) {
             let target_address = self.get_read_write_memory_address(&i);
             let MemoryMap(segment,section,_,_) = memory::get_memory_map(target_address);
-            use_write_cache = self.write_queue_enabled && segment.is_cached() && matches!(section,MemorySection::MainRAM | MemorySection::ScratchPad);
-            if !use_write_cache && dma_in_progress && !matches!(memory::get_memory_section(target_address),MemorySection::ScratchPad) {
-                return self.op_cycles;
-            }
-            if use_write_cache && self.write_queue.is_full() { // writing to a cached memory address with queue full
-                self.apply_delayed_load();
-                return self.op_cycles;
-            }
-        }
-        // 4) reading from an uncached address or reading from cached address that is pending in the write-queue
-        else if opcode.is_read_memory() {
-            let target_address = self.get_read_write_memory_address(&i);
-            if memory::get_memory_seg(target_address).is_cached() {
-                if self.write_queue.exists_address(target_address) {
-                    self.apply_delayed_load();
+            let is_scratchpad = matches!(section,MemorySection::ScratchPad);
+            // The scratchpad is accessed directly by the CPU and doesn't use the write queue.
+            // With SR.IsC set the store goes to the i-cache: this is decided now, not when the queued write reaches the bus.
+            use_write_cache = self.write_queue_enabled && segment.is_cached() && matches!(section,MemorySection::MainRAM) && !memory.get_cop0().is_cache_isolated();
+            if use_write_cache {
+                // writing to a cached memory address with queue full
+                if self.write_queue.is_full() {
+                    return self.op_cycles;
+                }
+                // SWL/SWR merge the register with the current memory word: pending writes to that word must be applied first
+                if matches!(opcode,Opcode::SWL | Opcode::SWR) && self.write_queue.overlaps(target_address & !3,4) {
                     return self.op_cycles;
                 }
             }
-            if dma_in_progress {
+            else if !is_scratchpad {
+                // a direct write (I/O, KSEG1, isolated cache) must not overtake older queued writes
+                if !self.write_queue.is_empty() {
+                    return self.op_cycles;
+                }
+                if dma_in_progress && !is_gte_memory {
+                    return self.op_cycles;
+                }
+            }
+        }
+        // 4) reading from an uncached address or reading from cached address that is pending in the write-queue
+        else if opcode.is_read_memory() || matches!(opcode,Opcode::LWC2) {
+            let target_address = self.get_read_write_memory_address(&i);
+            let MemoryMap(segment,section,_,_) = memory::get_memory_map(target_address);
+            match section {
+                // the scratchpad never has pending writes
+                MemorySection::ScratchPad => {}
+                // cached RAM read: wait only for the pending writes to the same word (covers LWL/LWR and partial overlaps)
+                MemorySection::MainRAM if segment.is_cached() => {
+                    if self.write_queue.overlaps(target_address & !3,4) {
+                        return self.op_cycles;
+                    }
+                }
+                // reads from uncached memory always wait for the write queue to empty
+                _ => {
+                    if !self.write_queue.is_empty() {
+                        return self.op_cycles;
+                    }
+                }
+            }
+            if dma_in_progress && !is_gte_memory {
                 // During DMA, any read access from RAM or I/O registers or filling more than 4 entries into the write queue will stall the CPU until the DMA is finished.
-                match memory::get_memory_section(target_address) {
+                match section {
                     MemorySection::IOPorts | MemorySection::MainRAM => {
                         return self.op_cycles;
                     }
                     _ => {}
                 }
-            }
-            // reads from uncached memory always wait for the write queue to empty
-            else if !self.write_queue.is_empty() {
-                self.apply_delayed_load();
-                return self.op_cycles;
             }
         }
 
@@ -822,26 +838,29 @@ impl Cpu {
                 }
             }
             self.write_queue_elapsed += self.op_cycles;
-            while self.write_queue_elapsed > QUEUE_WRITE_MEM_CYCLES {
-                self.write_queue_elapsed -= QUEUE_WRITE_MEM_CYCLES;
+            while self.write_queue_elapsed >= QUEUE_WRITE_MEM_CYCLES {
                 // perform a write to memory, we consider every write to memory a fixed 4 cycles penalty
-                if let Some((address,value,byte_size)) = self.write_queue.peek() {
-                    debug!("Cpu flushing queue ({byte_size}) {:08X} = {:08X}",address,value);
-                    let res = match byte_size {
-                        1 => self.write_data_memory::<8>(memory,address,value,false),
-                        2 => self.write_data_memory::<16>(memory,address,value,false),
-                        4 => self.write_data_memory::<32>(memory,address,value,false),
-                        _ => {
-                            unreachable!()
-                        }
-                    };
-                    if let Err(CpuException::ReadWriteWait) = res {
-                        break;
-                    }
-                    else {
-                        self.write_queue.dequeue();
-                    }
+                let Some((address,value,byte_size)) = self.write_queue.peek() else { break };
+                debug!("Cpu flushing queue ({byte_size}) {:08X} = {:08X}",address,value);
+                // the write goes straight to the bus: breakpoints and the debugger's last access were handled when the store
+                // was executed, and SR.IsC must not be checked again (see Bus::write_ignoring_cache_isolation)
+                let res = match byte_size {
+                    1 => memory.write_ignoring_cache_isolation::<8>(address,value),
+                    2 => memory.write_ignoring_cache_isolation::<16>(address,value),
+                    4 => memory.write_ignoring_cache_isolation::<32>(address,value),
+                    _ => unreachable!()
+                };
+                match res {
+                    WriteMemoryAccess::Wait => break,
+                    WriteMemoryAccess::Write(_) => {}
+                    other => warn!("Cpu write queue: write {:08X} = {:08X} failed: {:?}",address,value,other),
                 }
+                self.write_queue_elapsed -= QUEUE_WRITE_MEM_CYCLES;
+                self.write_queue.dequeue();
+            }
+            // the time left over must not be credited to the next queued write
+            if self.write_queue.is_empty() {
+                self.write_queue_elapsed = 0;
             }
         }
     }
@@ -1693,5 +1712,43 @@ impl Cpu {
         self.in_branch_delay_slot = false;
         debug!("Handling CPU exception {:?} at PC={:04X} [branch_delay={}]",cpu_exception,self.pc,is_branch_delay_slot);
         self.pc = memory.get_cop0_mut().do_exception(self.pc,cpu_exception,is_branch_delay_slot,self.branch_taken,branch_target_address,opcode);
+    }
+}
+
+#[cfg(test)]
+mod write_queue_tests {
+    use super::WriteQueue;
+
+    #[test]
+    fn partial_overlap_is_detected() {
+        let mut queue = WriteQueue::new();
+        queue.enqueue(0x8001_0001, 0xAA, 1); // sb at X+1
+        assert!(queue.overlaps(0x8001_0000, 4), "lw X must see the pending sb at X+1");
+        assert!(!queue.overlaps(0x8001_0004, 4));
+        assert!(!queue.overlaps(0x8001_0000, 1), "lb X doesn't touch X+1");
+    }
+
+    #[test]
+    fn segments_and_ram_mirrors_are_the_same_cell() {
+        let mut queue = WriteQueue::new();
+        queue.enqueue(0x8001_0000, 0, 4); // KSEG0
+        assert!(queue.overlaps(0x0001_0000, 4), "KUSEG alias");
+        assert!(queue.overlaps(0xA001_0000, 4), "KSEG1 alias");
+        assert!(queue.overlaps(0x8021_0000, 4), "RAM mirror at +2MB");
+        assert!(!queue.overlaps(0x1F80_0000, 4), "scratchpad is not RAM");
+    }
+
+    #[test]
+    fn all_entries_are_checked_after_wrap_around() {
+        let mut queue = WriteQueue::new();
+        for i in 0..4 {
+            queue.enqueue(0x8000_0000 + i * 4, 0, 4);
+        }
+        queue.dequeue();
+        queue.dequeue();
+        queue.enqueue(0x8000_0100, 0, 4); // stored at index 0, head is 2
+        assert!(queue.overlaps(0x8000_0100, 4));
+        assert!(queue.overlaps(0x8000_0008, 4));
+        assert!(!queue.overlaps(0x8000_0000, 4), "dequeued entries must be ignored");
     }
 }
